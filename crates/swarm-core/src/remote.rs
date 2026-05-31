@@ -470,9 +470,206 @@ fn reader_loop<R, FP, FE>(
     pending.lock().clear();
 }
 
+// ---------------------------------------------------------------------------
+// RemoteConnection: open + bootstrap one host, then drive it via an RpcClient
+// over an `ssh -- swarm-remote serve` bridge. This is the real client→ssh→
+// daemon→PTY path the desktop app uses; it wraps the pure helpers above with
+// the actual `ssh`/`scp` process spawning.
+// ---------------------------------------------------------------------------
+
+use std::process::{Child, Command, Stdio};
+
+/// Run an ssh/scp command to completion, mapping a non-zero exit to an error.
+fn run_status(program: &str, args: &[String]) -> io::Result<()> {
+    let status = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{program} exited with {status}")))
+    }
+}
+
+/// Run a remote shell command over the control socket and capture its stdout.
+fn ssh_capture(sock: &Path, host: &RemoteHost, remote_cmd: &str) -> io::Result<String> {
+    let out = Command::new("ssh")
+        .args(channel_args(sock, host, remote_cmd))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A live connection to one remote host: the ControlMaster, the bridge child
+/// process, and the [`RpcClient`] driving it.
+pub struct RemoteConnection {
+    host: RemoteHost,
+    sock: PathBuf,
+    client: RpcClient<std::process::ChildStdin>,
+    _bridge: Child,
+}
+
+impl RemoteConnection {
+    /// Open and bootstrap a host: establish the ControlMaster, verify the target
+    /// is Linux x86_64, upload the helper if missing or hash-mismatched, then
+    /// spawn `swarm-remote serve` and wrap it in an [`RpcClient`].
+    ///
+    /// `ssh_dir` holds the per-host control socket (e.g. `~/.swarm/ssh`);
+    /// `helper_local` is the bundled static-musl helper binary to upload.
+    pub fn open<FP, FE>(
+        host: &RemoteHost,
+        ssh_dir: &Path,
+        helper_local: &Path,
+        on_pty_frame: FP,
+        on_event: FE,
+    ) -> io::Result<RemoteConnection>
+    where
+        FP: Fn(String, Vec<u8>) + Send + 'static,
+        FE: Fn(serde_json::Value) + Send + 'static,
+    {
+        std::fs::create_dir_all(ssh_dir)?;
+        let sock = control_socket_path(ssh_dir, host);
+
+        // 1. ControlMaster (one authentication; `-fN` returns once it's up).
+        run_status("ssh", &master_open_args(&sock, host))?;
+
+        // 2. Refuse anything but the supported target.
+        let uname = ssh_capture(&sock, host, "uname -sm")?;
+        let (os, arch) = parse_uname(&uname)
+            .ok_or_else(|| io::Error::other(format!("unparseable uname: {uname:?}")))?;
+        if !is_supported_target(&os, &arch) {
+            return Err(io::Error::other(format!(
+                "unsupported remote target: {os} {arch} (need Linux x86_64)"
+            )));
+        }
+
+        // 3. Ensure the install dir, then upload the helper if needed.
+        run_status("ssh", &channel_args(&sock, host, &ensure_dir_command()))?;
+        let bytes = std::fs::read(helper_local)?;
+        let local_sha = sha256_hex(&bytes);
+        let remote_path = remote_helper_path(crate::rpc::RPC_VERSION);
+        let probe = ssh_capture(
+            &sock,
+            host,
+            &format!("sha256sum {remote_path} 2>/dev/null || true"),
+        )?;
+        if needs_upload(&local_sha, parse_sha256sum(&probe).as_deref()) {
+            run_status(
+                "scp",
+                &scp_upload_args(&sock, helper_local, host, &remote_path),
+            )?;
+            run_status(
+                "ssh",
+                &channel_args(&sock, host, &format!("chmod 700 {remote_path}")),
+            )?;
+            // Verify the upload landed intact before we exec it.
+            let after = ssh_capture(&sock, host, &format!("sha256sum {remote_path}"))?;
+            if parse_sha256sum(&after).as_deref() != Some(local_sha.as_str()) {
+                return Err(io::Error::other(
+                    "uploaded helper failed its integrity check",
+                ));
+            }
+        }
+
+        // 4. Spawn the bridge and drive it over the RpcClient. Default SHELL to
+        // bash when the non-interactive SSH env doesn't carry one — the remote
+        // PTY's login-shell wrapper resolves $SHELL, and a bare server may not
+        // have the zsh fallback installed.
+        let serve_cmd = format!("SHELL=\"${{SHELL:-/bin/bash}}\" {remote_path} serve");
+        let mut bridge = Command::new("ssh")
+            .args(channel_args(&sock, host, &serve_cmd))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = bridge
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("no bridge stdin"))?;
+        let stdout = bridge
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("no bridge stdout"))?;
+        let client = RpcClient::start(stdout, stdin, on_pty_frame, on_event)?;
+
+        Ok(RemoteConnection {
+            host: host.clone(),
+            sock,
+            client,
+            _bridge: bridge,
+        })
+    }
+
+    /// The RpcClient for issuing `pty_*` calls.
+    pub fn client(&self) -> &RpcClient<std::process::ChildStdin> {
+        &self.client
+    }
+
+    pub fn host(&self) -> &RemoteHost {
+        &self.host
+    }
+
+    /// Tear down: kill the bridge and close the ControlMaster. PTYs in the remote
+    /// daemon survive (that is the point) — this only ends *this* connection.
+    pub fn close(mut self) {
+        let _ = self._bridge.kill();
+        let _ = run_status("ssh", &master_ctl_args(&self.sock, &self.host, "exit"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// End-to-end against a REAL ssh server. Ignored by default; run with
+    /// `SWARM_TEST_HOST=user@host SWARM_TEST_HELPER=/path/to/musl/swarm-remote \
+    ///  cargo test -p swarm-core --no-default-features remote_connection_drives_a_real_pty \
+    ///  -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "hits a real ssh server (set SWARM_TEST_HOST + SWARM_TEST_HELPER)"]
+    fn remote_connection_drives_a_real_pty() {
+        let host = std::env::var("SWARM_TEST_HOST").expect("SWARM_TEST_HOST");
+        let helper = std::env::var("SWARM_TEST_HELPER").expect("SWARM_TEST_HELPER");
+        let frames: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = frames.clone();
+        let ssh_dir = std::env::temp_dir().join("swarm-itest-ssh");
+
+        let conn = RemoteConnection::open(
+            &RemoteHost(host),
+            &ssh_dir,
+            Path::new(&helper),
+            move |pane, bytes| captured.lock().unwrap().push((pane, bytes.len())),
+            |_ev| {},
+        )
+        .expect("open + bootstrap connection");
+
+        let resp = conn
+            .client()
+            .pty_spawn(
+                "itest",
+                ".",
+                "bash",
+                vec!["-c".into(), "echo hello-remote; sleep 2".into()],
+                80,
+                24,
+            )
+            .expect("pty_spawn call");
+        assert!(resp.ok.is_some(), "spawn should succeed: {resp:?}");
+
+        // Give the remote PTY time to render and stream frames.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let got = frames.lock().unwrap().clone();
+        assert!(!got.is_empty(), "expected PTY frames, got none");
+        assert!(
+            got.iter().any(|(pane, _)| pane == "itest"),
+            "frames should be tagged with the pane id: {got:?}"
+        );
+        conn.close();
+    }
     use std::path::Path;
 
     fn host() -> RemoteHost {
