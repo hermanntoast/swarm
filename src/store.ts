@@ -275,6 +275,12 @@ interface State {
   /// security boundary) and adopt whatever the user picks as a new workspace.
   /// No-op when the user cancels the dialog.
   addWorkspace(): Promise<void>;
+  /// Adopt a REMOTE (SSH) workspace: register + confirm the host (Rust raises
+  /// the native confirm; a cancel returns false and we abort silently), open
+  /// the connection, and create a workspace whose `repo.location` is remote.
+  /// Git/SCM is local-only for now, so the remote repo is minimal (`isRepo:
+  /// false`, no branch/origin) and the local-only watchers/PR fetch are skipped.
+  addRemoteWorkspace(host: string, path: string): Promise<void>;
   /// Raise the native folder picker for a *missing* workspace (one whose
   /// `repo.path` no longer exists on disk) and adopt the result in-place: the
   /// workspace keeps its id, name, tabs, and panes; only `repo` swaps. Lets
@@ -801,6 +807,61 @@ export const useStore = create<State>((set, get) => {
           ghLoginOnce().then((l) => patch(id, { ghLogin: l }));
           get().loadPrs(id);
         }
+      } catch (e: any) {
+        set({ error: e?.message ?? String(e) });
+      } finally {
+        set({ busy: false });
+      }
+    },
+
+    async addRemoteWorkspace(host, path) {
+      const h = host.trim();
+      const p = path.trim() || "~";
+      if (!h) return;
+      set({ busy: true, error: null });
+      try {
+        if (!get().agents.length) set({ agents: await api.listAgents() });
+        // Registration raises the native confirm (the SSH analogue of the
+        // workspace path guard). A false return = the user cancelled — abort
+        // silently, exactly like a cancelled folder picker.
+        const ok = await api.registerRemoteHost(h);
+        if (!ok) return;
+        // Open (and bootstrap) the connection. Idempotent server-side, so a
+        // re-add of an already-connected host is a no-op.
+        await api.remoteConnect(h);
+        // Name from the path's basename, but the bare home (`~`) is no name —
+        // fall back to the host so the rail square reads as the machine.
+        const base = p.split("/").filter(Boolean).pop();
+        const name = base && base !== "~" ? base : h;
+        // Git over the remote transport is a later milestone — keep SCM empty:
+        // not a repo, no branch, no origin. The location is what makes the
+        // pane's PTYs drive the remote daemon (see makePtyApi in Terminal.tsx).
+        const repo: RepoInfo = {
+          path: p,
+          name,
+          headBranch: null,
+          location: { kind: "remote", host: h, path: p },
+          isRepo: false,
+          originUrl: null,
+        };
+        const id = uid("ws");
+        const ws: Workspace = {
+          id,
+          repo,
+          panel: "scm",
+          editor: { type: "terminal" },
+          tabs: [],
+          activeTab: null,
+          commitMsg: "",
+          changes: [],
+          diffStats: null,
+          prs: [],
+          ghLogin: null,
+        };
+        set((s) => ({ workspaces: [...s.workspaces, ws], activeWorkspaceId: id }));
+        // No watchWorktree / refreshStatus / loadPrs — those are local-git-only
+        // for now (guarded by `repo.location.kind === "local"` / `isRepo`).
+        get().addPane(undefined, id);
       } catch (e: any) {
         set({ error: e?.message ?? String(e) });
       } finally {

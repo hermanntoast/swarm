@@ -28,7 +28,8 @@ import { openExternal } from "../lib/external";
 import { confirmDialog } from "../lib/dialog";
 import { setTerminalSurface } from "../lib/theme";
 import { useStore, type Pane } from "../store";
-import type { PtyHandle } from "../lib/types";
+import { makePtyApi } from "../lib/pty";
+import type { Location, PtyHandle } from "../lib/types";
 import { ContextMenu, useContextMenu } from "./ContextMenu";
 import type { MenuItem } from "../lib/menu";
 import { joinPaths, registerDrop } from "../lib/drop";
@@ -69,6 +70,17 @@ export function Terminal({
   const measureRef = useRef<HTMLSpanElement>(null);
   const scrollbarRef = useRef<HTMLDivElement>(null);
   const ptyHandleRef = useRef<PtyHandle | null>(null);
+
+  // Where this pane's PTY lives (local machine vs a remote SSH host), read from
+  // its workspace's repo.location. `pty` is the location-agnostic router: spawn/
+  // write/resize/kill go to the local `api.pty*` or the host-addressed
+  // `api.remotePty*` IPC accordingly, over the SAME grid Channel so rendering is
+  // identical. ONLY these four calls are routed (per scope); the geometry/
+  // scroll/visibility IPC is unchanged.
+  const location: Location =
+    useStore.getState().workspaces.find((w) => w.id === pane.workspaceId)?.repo.location ??
+    ({ kind: "local" } as const);
+  const pty = makePtyApi(location);
 
   // Backend-independent model + draw layer.
   const gridRef = useRef(new Grid());
@@ -309,7 +321,7 @@ export function Terminal({
     if (last && last.cols === dims.cols && last.rows === dims.rows) return;
     lastSent.current = dims;
     const id = ptyHandleRef.current;
-    if (id) api.ptyResize(id, dims.cols, dims.rows).catch(() => {});
+    if (id) pty.resize(id, dims.cols, dims.rows).catch(() => {});
   };
 
   // Wait for a real laid-out size before the spawn measures geometry.
@@ -361,7 +373,7 @@ export function Terminal({
     // Focus reporting (DEC 1004) when the program asked for it.
     const id = ptyHandleRef.current;
     const seq = focusEvent(gridRef.current.mode, focused);
-    if (id && seq) api.ptyWrite(id, seq);
+    if (id && seq) pty.write(id, seq);
     if (focused) gridRef.current.markAllDirty();
     scheduleRender();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -371,7 +383,13 @@ export function Terminal({
     let cancelled = false;
     measureMetrics();
     (async () => {
-      const existing = useStore.getState().panes.find((p) => p.paneId === pane.paneId)?.pty;
+      // Remote reattach across a reload is a known follow-up — the local
+      // `ptyAlive`/`ptyReattach` IPC only addresses local PTYs, so for a remote
+      // pane we skip the reattach path and spawn fresh below.
+      const existing =
+        location.kind === "local"
+          ? useStore.getState().panes.find((p) => p.paneId === pane.paneId)?.pty
+          : undefined;
       // Post-reload reattach: a surviving PTY's handle was provisionally
       // stored without a token (token: ""). Going through `ptyReattach`
       // rebinds the channel and ROTATES the sealed token — so the
@@ -396,12 +414,17 @@ export function Terminal({
       const { cols, rows } = await measureReady(() => cancelled);
       if (cancelled) return;
       try {
-        const handle = await api.ptySpawn(
+        // A remote pane needs its SSH connection open before the daemon can
+        // spawn the PTY. `remoteConnect` is idempotent server-side, so calling
+        // it per pane is cheap (the first pane bootstraps; the rest no-op).
+        if (location.kind === "remote") await api.remoteConnect(location.host);
+        if (cancelled) return;
+        const handle = await pty.spawn(
           { cwd: pane.cwd, command: pane.command, args: pane.args, env: pane.env, cols, rows },
           apply,
         );
         if (!useStore.getState().panes.some((p) => p.paneId === pane.paneId)) {
-          api.ptyKill(handle);
+          pty.kill(handle);
           return;
         }
         ptyHandleRef.current = handle;
@@ -471,7 +494,7 @@ export function Terminal({
     return registerDrop(pane.paneId, (paths) => {
       const id = ptyHandleRef.current;
       if (!id || !paths.length) return;
-      api.ptyWrite(id, wrapPaste(joinPaths(paths), gridRef.current.mode));
+      pty.write(id, wrapPaste(joinPaths(paths), gridRef.current.mode));
       wrapRef.current?.focus();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -587,7 +610,7 @@ export function Terminal({
       if (id) {
         // Typing snaps the viewport back to the live tail (matches every terminal).
         if (gridRef.current.displayOffset > 0) api.ptyScroll(id, -1_000_000).catch(() => {});
-        api.ptyWrite(id, seq);
+        pty.write(id, seq);
       }
       clearSelection();
     }
@@ -635,7 +658,7 @@ export function Terminal({
         if (!ok) return;
       }
     }
-    api.ptyWrite(id, wrapped);
+    pty.write(id, wrapped);
   };
 
   // Menu-triggered paste: the clipboard isn't carried on a synthetic event, so
@@ -668,7 +691,7 @@ export function Terminal({
       // Pane changed (and so the PTY's token rotated, or the pane is gone)
       // while we were saving: drop the paste, it would be rejected anyway.
       if (ptyHandleRef.current?.id !== handle.id) return;
-      api.ptyWrite(handle, wrapPaste(path, gridRef.current.mode));
+      pty.write(handle, wrapPaste(path, gridRef.current.mode));
     } catch {
       /* couldn't read or save the image — nothing to paste */
     }
@@ -728,7 +751,7 @@ export function Terminal({
       );
       if (seq) {
         e.preventDefault();
-        api.ptyWrite(id, seq);
+        pty.write(id, seq);
         return;
       }
     }
@@ -799,7 +822,7 @@ export function Terminal({
         },
         g.mode,
       );
-      if (seq) api.ptyWrite(id, seq);
+      if (seq) pty.write(id, seq);
     }
   };
 
@@ -820,7 +843,7 @@ export function Terminal({
         },
         g.mode,
       );
-      if (seq) api.ptyWrite(id, seq);
+      if (seq) pty.write(id, seq);
     }
     if (draggingRef.current) {
       draggingRef.current = false;
@@ -850,7 +873,7 @@ export function Terminal({
         },
         g.mode,
       );
-      if (seq) api.ptyWrite(id, seq.repeat(lines));
+      if (seq) pty.write(id, seq.repeat(lines));
       return;
     }
     if (wheelScrollsBuffer(g.mode)) {
@@ -858,7 +881,7 @@ export function Terminal({
       return;
     }
     const fb = wheelFallback(g.mode, up, lines);
-    if (fb) api.ptyWrite(id, fb);
+    if (fb) pty.write(id, fb);
   };
 
   // Right-click menu for the canvas — always shown (even over a mouse-reporting
@@ -885,7 +908,7 @@ export function Terminal({
         label: "Clear",
         icon: <Eraser size={14} />,
         // Ctrl+L — the readline/shell clear-screen binding; redraws TUIs too.
-        onClick: () => id && api.ptyWrite(id, "\x0c"),
+        onClick: () => id && pty.write(id, "\x0c"),
       },
       { kind: "separator" },
       {

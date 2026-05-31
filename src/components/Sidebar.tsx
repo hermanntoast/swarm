@@ -16,11 +16,13 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Server,
   TerminalSquare,
   X,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Modal } from "./Modal";
+import { RemoteAddModal } from "./RemoteAddModal";
 import { useActiveWorkspace, useStore, type Panel } from "../store";
 import { NotificationsPanel, PullRequestsPanel, SourceControlPanel } from "./panels";
 import { GraphPanel } from "./GraphPanel";
@@ -379,6 +381,8 @@ export function Sidebar({ onShowShortcuts }: { onShowShortcuts: () => void }) {
   // The workspace currently being renamed (its id), or null. Drives the rename
   // modal below the rail.
   const [renaming, setRenaming] = useState<string | null>(null);
+  // Whether the "Remote (SSH)…" add-workspace modal is open.
+  const [addingRemote, setAddingRemote] = useState(false);
 
   // Right-click context menu for a workspace square — shared <ContextMenu>. The
   // tear-down item prompts when an agent is running (closeWorkspaceWithConfirm),
@@ -448,6 +452,22 @@ export function Sidebar({ onShowShortcuts }: { onShowShortcuts: () => void }) {
     ];
   };
 
+  // The "Add project" popover: a local folder (the native picker, via
+  // addWorkspace) or a remote SSH host (the RemoteAddModal). Reuses the shared
+  // ContextMenu surface, anchored to the clicked button.
+  const addMenu = (): MenuItem[] => [
+    {
+      label: "Local folder…",
+      icon: <FolderOpen size={14} />,
+      onClick: () => pickRepo(addWorkspace),
+    },
+    {
+      label: "Remote (SSH)…",
+      icon: <Server size={14} />,
+      onClick: () => setAddingRemote(true),
+    },
+  ];
+
   // Drag the invisible handle on the panel's right edge to resize it (regular
   // mode only). Writes --panel-w straight to the DOM for a jank-free drag, then
   // persists the final width. Clamping mirrors App's panelMax().
@@ -499,7 +519,7 @@ export function Sidebar({ onShowShortcuts }: { onShowShortcuts: () => void }) {
           type="button"
           className="icon-btn h-8 w-8"
           title="Add project"
-          onClick={() => pickRepo(addWorkspace)}
+          onClick={(e) => openMenu(e, addMenu())}
         >
           <Plus size={16} />
         </button>
@@ -602,7 +622,7 @@ export function Sidebar({ onShowShortcuts }: { onShowShortcuts: () => void }) {
               <button
                 type="button"
                 className="btn btn-accent mx-auto"
-                onClick={() => pickRepo(addWorkspace)}
+                onClick={(e) => openMenu(e, addMenu())}
               >
                 <Plus size={15} /> Add project
               </button>
@@ -648,8 +668,11 @@ export function Sidebar({ onShowShortcuts }: { onShowShortcuts: () => void }) {
         </div>
       )}
 
-      {/* Workspace context menu (right-click a rail square) — shared surface. */}
+      {/* Shared menu surface: the workspace right-click menu AND the "Add
+          project" popover (local folder / remote SSH). */}
       <ContextMenu menu={menu} onClose={closeMenu} />
+
+      {addingRemote && <RemoteAddModal onClose={() => setAddingRemote(false)} />}
 
       {renaming &&
         (() => {

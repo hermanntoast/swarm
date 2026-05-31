@@ -49,6 +49,8 @@ vi.mock("../lib/ipc", () => ({
     ptyReap: vi.fn(),
     agentSessionResume: vi.fn().mockResolvedValue(null),
     agentSessionForget: vi.fn(),
+    registerRemoteHost: vi.fn(),
+    remoteConnect: vi.fn(),
   },
 }));
 
@@ -324,6 +326,71 @@ describe("addWorkspace", () => {
     await addWorkspace("/repo");
     await vi.waitFor(() => expect(s().workspaces[0].prs).toHaveLength(1));
     expect(s().workspaces[0].ghLogin).toBe("octocat");
+  });
+});
+
+describe("addRemoteWorkspace", () => {
+  it("adds nothing when the user cancels the host confirm", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(false);
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    const st = s();
+    expect(st.workspaces).toHaveLength(0);
+    expect(st.panes).toHaveLength(0);
+    expect(st.error).toBeNull();
+    expect(st.busy).toBe(false);
+    // A cancelled confirm must never open the connection.
+    expect(m.remoteConnect).not.toHaveBeenCalled();
+  });
+
+  it("registers + connects the host and creates a remote workspace with a pane", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce(undefined);
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    const st = s();
+    expect(m.registerRemoteHost).toHaveBeenCalledWith("build-box");
+    expect(m.remoteConnect).toHaveBeenCalledWith("build-box");
+    expect(st.workspaces).toHaveLength(1);
+    const ws = st.workspaces[0];
+    expect(st.activeWorkspaceId).toBe(ws.id);
+    expect(ws.repo.location).toEqual({ kind: "remote", host: "build-box", path: "/srv/app" });
+    expect(ws.repo.path).toBe("/srv/app");
+    expect(ws.repo.name).toBe("app"); // basename of the path
+    expect(ws.repo.isRepo).toBe(false);
+    expect(ws.repo.headBranch).toBeNull();
+    expect(ws.repo.originUrl).toBeNull();
+    // One pane spawns into the remote cwd.
+    expect(st.panes).toHaveLength(1);
+    expect(st.panes[0].workspaceId).toBe(ws.id);
+    expect(st.panes[0].cwd).toBe("/srv/app");
+    // Local-only git wiring is skipped for a remote workspace.
+    expect(m.watchWorktree).not.toHaveBeenCalled();
+    expect(m.statusAndStats).not.toHaveBeenCalled();
+    expect(m.prList).not.toHaveBeenCalled();
+    expect(st.busy).toBe(false);
+  });
+
+  it("defaults a blank path to the remote home (~) and derives the name from the host", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    await s().addRemoteWorkspace("build-box", "   ");
+    const ws = s().workspaces[0];
+    expect(ws.repo.path).toBe("~");
+    expect(ws.repo.location).toEqual({ kind: "remote", host: "build-box", path: "~" });
+    expect(ws.repo.name).toBe("build-box"); // no path basename → fall back to host
+  });
+
+  it("is a no-op for a blank host", async () => {
+    await s().addRemoteWorkspace("   ", "/srv/app");
+    expect(s().workspaces).toHaveLength(0);
+    expect(m.registerRemoteHost).not.toHaveBeenCalled();
+  });
+
+  it("surfaces a connection error and clears busy", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockRejectedValueOnce(new Error("ssh: connection refused"));
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    expect(s().error).toBe("ssh: connection refused");
+    expect(s().workspaces).toHaveLength(0);
+    expect(s().busy).toBe(false);
   });
 });
 
