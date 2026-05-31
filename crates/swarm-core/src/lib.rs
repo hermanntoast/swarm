@@ -22,5 +22,6 @@ pub mod github;
 pub mod guard;
 pub mod notify_helper;
 pub mod osc;
+pub mod rpc;
 pub mod terminal;
 pub mod watcher;
