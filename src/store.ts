@@ -550,12 +550,13 @@ export const useStore = create<State>((set, get) => {
       if (!get().hydrated) return;
       const { workspaces, panes, activeWorkspaceId } = get();
       saveSnap({
-        v: 1,
+        v: 2,
         activeWorkspaceId,
         workspaces: workspaces.map((w) => ({
           id: w.id,
           repoPath: w.repo.path,
           name: w.name,
+          location: w.repo.location,
           panel: w.panel,
           activeTab: w.activeTab,
           tabs: w.tabs.map((t) => ({ id: t.id, layout: t.layout, activeLeaf: t.activeLeaf })),
@@ -615,6 +616,7 @@ export const useStore = create<State>((set, get) => {
                 path: sw.repoPath,
                 name: sw.name ?? sw.repoPath.split("/").pop() ?? sw.repoPath,
                 headBranch: null,
+                location: sw.location ?? { kind: "local" },
                 isRepo: false,
                 originUrl: null,
                 missing: true,

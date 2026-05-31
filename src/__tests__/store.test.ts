@@ -120,6 +120,7 @@ const repo = (path = "/repo"): RepoInfo => ({
   path,
   name: path.split("/").pop()!,
   headBranch: "main",
+  location: { kind: "local" },
   isRepo: true,
   originUrl: null,
 });
@@ -215,6 +216,9 @@ async function addWorkspace(
     path,
     name: opts.name ?? path.split("/").filter(Boolean).pop() ?? path,
     headBranch: opts.isRepo === false ? null : "main",
+    // The real `api.pickWorkspace` defaults `location` to local (see ipc.ts
+    // `withLocation`); the mock bypasses that wrapper, so set it here.
+    location: { kind: "local" },
     isRepo: opts.isRepo ?? true,
     originUrl: null,
   });
@@ -1238,9 +1242,10 @@ describe("persist + hydrate", () => {
     s().persist();
     expect(m.saveSession).toHaveBeenCalledTimes(1);
     const snap = JSON.parse(m.saveSession.mock.calls[0][0]);
-    expect(snap.v).toBe(1);
+    expect(snap.v).toBe(2);
     expect(snap.workspaces).toHaveLength(1);
     expect(snap.workspaces[0].repoPath).toBe("/repo");
+    expect(snap.workspaces[0].location).toEqual({ kind: "local" });
     expect(snap.workspaces[0].panes).toHaveLength(1);
   });
 

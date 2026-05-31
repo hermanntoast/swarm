@@ -18,19 +18,30 @@ import type {
   WireUpdate,
 } from "./types";
 
+// Older Rust `repo_info`/`pick_workspace`/`init_repo` responses don't carry the
+// `location` field yet; default it to local so the frontend's required TS field
+// is always present at the one boundary where a RepoInfo crosses from Rust.
+function withLocation(info: RepoInfo): RepoInfo {
+  return info.location ? info : { ...info, location: { kind: "local" } };
+}
+
 export const api = {
   // Raise the OS folder picker in Rust, register the picked path with the
   // workspace guard, and return its repo info. Replaces the old
   // renderer-side dialog + `register_root` pair: the registry is now a real
   // security boundary because the renderer can no longer authorize a path.
   // `null` when the user cancels the dialog.
-  pickWorkspace: () => invoke<RepoInfo | null>("pick_workspace"),
-  repoInfo: (path: string) => invoke<RepoInfo>("repo_info", { path }),
+  pickWorkspace: () =>
+    invoke<RepoInfo | null>("pick_workspace").then((r) => (r ? withLocation(r) : r)),
+  repoInfo: (path: string) => invoke<RepoInfo>("repo_info", { path }).then(withLocation),
   // Session-restore variant: returns null for a path that no longer resolves
   // (renamed / moved / deleted while swarm was off), so the renderer can keep a
   // "missing" workspace stub in the sidebar instead of silently dropping it.
-  repoInfoForRestore: (path: string) => invoke<RepoInfo | null>("repo_info_for_restore", { path }),
-  initRepo: (path: string) => invoke<RepoInfo>("init_repo", { path }),
+  repoInfoForRestore: (path: string) =>
+    invoke<RepoInfo | null>("repo_info_for_restore", { path }).then((r) =>
+      r ? withLocation(r) : r,
+    ),
+  initRepo: (path: string) => invoke<RepoInfo>("init_repo", { path }).then(withLocation),
   fileDiffHunks: (worktreePath: string, file: string, staged: boolean) =>
     invoke<HunkBundle>("file_diff_hunks", { worktreePath, file, staged }),
   statusAndStats: (worktreePath: string) =>

@@ -8,10 +8,18 @@ export interface PtyHandle {
   token: string;
 }
 
+// Where a workspace's repo physically lives. A `local` repo is on this machine;
+// a `remote` repo is reached over an SSH helper-daemon transport (host + the
+// absolute path on that host). Defaulted to `{ kind: "local" }` everywhere a
+// RepoInfo is built from a Rust response that predates this field.
+export type Location = { kind: "local" } | { kind: "remote"; host: string; path: string };
+
 export interface RepoInfo {
   path: string;
   name: string;
   headBranch: string | null;
+  // Where this repo lives (local machine vs a remote SSH host).
+  location: Location;
   // false when the opened path is a plain folder with no git repo yet.
   isRepo: boolean;
   // URL of the `origin` remote when one is configured. Drives the PR panel's

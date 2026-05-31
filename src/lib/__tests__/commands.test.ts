@@ -22,6 +22,7 @@ const repo = (name: string): RepoInfo => ({
   path: `/${name}`,
   name,
   headBranch: "main",
+  location: { kind: "local" },
   isRepo: true,
   originUrl: null,
 });
