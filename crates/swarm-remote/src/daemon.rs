@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The persistent PTY daemon and the thin SSH bridge.
+//!
+//! PTY survival across an SSH drop is the whole point of running a daemon: the
+//! `swarm-remote daemon` process owns the [`TerminalManager`] and listens on a
+//! unix socket; an `ssh host -- swarm-remote serve` invocation is just a
+//! *bridge* that pumps bytes between its stdio (the SSH pipe) and that socket.
+//! When the SSH connection drops the bridge dies, but the daemon — and every
+//! live PTY in it — keeps running. A reconnect starts a fresh bridge and
+//! re-attaches to the live PTYs via `pty_attach` (the same swap-the-frame-sink
+//! mechanism that lets the desktop app reattach after a webview reload).
+//!
+//! Wire: a connection speaks the same framed protocol as [`crate::serve`] —
+//! Hello handshake, then `Control` [`Request`]/[`Response`] for the `pty_*`
+//! methods, with `PtyFrame`/`Event` frames pushed from the daemon to the
+//! currently-attached bridge.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use swarm_core::rpc::{
+    encode_frame, FrameDecoder, FrameKind, Hello, PtyFramePayload, Request, Response,
+};
+use swarm_core::terminal::{
+    EventSink, FrameSink, SpawnOpts, SpawnResult, TermEvent, TerminalManager,
+};
+
+use crate::serve::HELPER_VERSION;
+
+/// `~/.swarm-remote/run` — holds the daemon socket and log. Created `0700`.
+fn run_dir() -> io::Result<PathBuf> {
+    let home = dirs_home()?;
+    Ok(home.join(".swarm-remote").join("run"))
+}
+
+/// HOME without pulling a crate: the daemon runs in the user's own account.
+fn dirs_home() -> io::Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME not set"))
+}
+
+/// Path of the daemon's unix socket.
+pub fn daemon_socket_path() -> io::Result<PathBuf> {
+    Ok(run_dir()?.join("daemon.sock"))
+}
+
+fn restrict_dir(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+// ---------------------------------------------------------------------------
+// Socket-backed sinks: relay a PTY's frames/events to the attached bridge.
+// ---------------------------------------------------------------------------
+
+/// A [`FrameSink`] that writes grid frames to a connection as `PtyFrame`s tagged
+/// with the pane id. A write failure (the bridge went away) is swallowed exactly
+/// like the desktop app's detached-channel case — the PTY stays alive.
+struct SocketFrameSink {
+    out: Arc<Mutex<UnixStream>>,
+    pane_id: String,
+}
+
+impl FrameSink for SocketFrameSink {
+    fn send_frame(&self, bytes: Vec<u8>) {
+        let payload = PtyFramePayload {
+            pane_id: self.pane_id.clone(),
+            frame: bytes,
+        }
+        .encode();
+        let frame = encode_frame(FrameKind::PtyFrame, &payload);
+        let _ = self
+            .out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_all(&frame);
+    }
+}
+
+/// An [`EventSink`] that relays terminal events to the bridge as JSON `Event`
+/// frames so the client learns about title changes, exits, and notifications.
+struct SocketEventSink {
+    out: Arc<Mutex<UnixStream>>,
+}
+
+impl SocketEventSink {
+    fn send(&self, value: serde_json::Value) {
+        if let Ok(payload) = serde_json::to_vec(&value) {
+            let frame = encode_frame(FrameKind::Event, &payload);
+            let _ = self
+                .out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_all(&frame);
+        }
+    }
+}
+
+impl EventSink for SocketEventSink {
+    fn emit(&self, event: TermEvent) {
+        let v = match event {
+            TermEvent::Title { id, title } => {
+                serde_json::json!({ "type": "title", "id": id, "title": title })
+            }
+            TermEvent::Clipboard { id, text } => {
+                serde_json::json!({ "type": "clipboard", "id": id, "text": text })
+            }
+            TermEvent::Exit { id, code } => {
+                serde_json::json!({ "type": "exit", "id": id, "code": code })
+            }
+            TermEvent::Notify { id, title, body } => {
+                serde_json::json!({ "type": "notify", "id": id, "title": title, "body": body })
+            }
+            TermEvent::Attention { id } => serde_json::json!({ "type": "attention", "id": id }),
+        };
+        self.send(v);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Daemon
+// ---------------------------------------------------------------------------
+
+/// Run the daemon: bind the socket and serve bridge connections forever. If a
+/// live daemon already owns the socket, exit cleanly (singleton).
+pub fn run_daemon() -> io::Result<()> {
+    let dir = run_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    restrict_dir(&dir);
+    if let Some(parent) = dir.parent() {
+        restrict_dir(parent);
+    }
+    let sock = daemon_socket_path()?;
+
+    // Singleton: if something answers on the socket, another daemon is live.
+    if UnixStream::connect(&sock).is_ok() {
+        return Ok(());
+    }
+    // Otherwise the socket file is stale (crash/reboot) — remove and rebind.
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock)?;
+
+    // One TerminalManager shared by every bridge connection — this is what makes
+    // PTYs outlive any single connection.
+    let manager = TerminalManager::default();
+    let ids = Arc::new(AtomicU64::new(1));
+
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let manager = manager.clone();
+        let ids = ids.clone();
+        std::thread::spawn(move || {
+            let _ = handle_connection(stream, manager, ids);
+        });
+    }
+    Ok(())
+}
+
+fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+/// Serve one bridge connection: handshake, then dispatch `pty_*` requests
+/// against the shared manager, installing this connection's socket as the frame
+/// sink for any PTY it spawns or attaches. PTYs spawned/attached here are tracked
+/// so they can be detached when the bridge goes away (see below).
+fn handle_connection(
+    stream: UnixStream,
+    manager: TerminalManager,
+    ids: Arc<AtomicU64>,
+) -> io::Result<()> {
+    let read_half = stream.try_clone()?;
+    let out = Arc::new(Mutex::new(stream));
+    // (pty_id, token) for every PTY this connection owns a sink for.
+    let owned: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let result = session_loop(read_half, &out, &manager, &ids, &owned);
+
+    // Bridge gone (clean EOF or error). The PTYs MUST stay live in the shared
+    // manager — that is the whole point — but two things have to happen or the
+    // bridge process never exits: (1) hide this connection's PTYs so the render
+    // threads stop snapshotting into a dead socket, and (2) shut the socket down
+    // so the bridge's read side gets EOF. The sinks still hold socket handles
+    // (the event sink isn't swappable yet), so an explicit shutdown — not just
+    // dropping handles — is what releases the bridge.
+    for (id, token) in owned.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let _ = manager.set_visible(id, token, false);
+    }
+    let _ = out
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shutdown(std::net::Shutdown::Both);
+    result
+}
+
+/// The handshake + request loop for one connection. Returns when the peer closes
+/// the stream (`Ok`) or on a protocol error.
+fn session_loop(
+    mut reader: UnixStream,
+    out: &Arc<Mutex<UnixStream>>,
+    manager: &TerminalManager,
+    ids: &Arc<AtomicU64>,
+    owned: &Arc<Mutex<Vec<(String, String)>>>,
+) -> io::Result<()> {
+    write_control(out, &serde_json::to_vec(&Hello::current(HELPER_VERSION))?)?;
+
+    let mut dec = FrameDecoder::new();
+    let mut handshaken = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        loop {
+            match dec.next_frame().map_err(io_err)? {
+                Some((FrameKind::Control, payload)) => {
+                    if !handshaken {
+                        let peer: Hello = serde_json::from_slice(&payload).map_err(io_err)?;
+                        peer.check_compatible().map_err(io_err)?;
+                        handshaken = true;
+                    } else {
+                        let req: Request = serde_json::from_slice(&payload).map_err(io_err)?;
+                        let resp = dispatch(&req, manager, ids, out, owned);
+                        write_control(out, &serde_json::to_vec(&resp)?)?;
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        dec.push(&buf[..n]);
+    }
+}
+
+fn write_control(out: &Arc<Mutex<UnixStream>>, payload: &[u8]) -> io::Result<()> {
+    let frame = encode_frame(FrameKind::Control, payload);
+    let mut g = out.lock().unwrap_or_else(|e| e.into_inner());
+    g.write_all(&frame)?;
+    g.flush()
+}
+
+/// Map one request to a response, performing the PTY side effect. Frame/event
+/// streaming is wired through `out` so it reaches whichever bridge is attached.
+fn dispatch(
+    req: &Request,
+    manager: &TerminalManager,
+    ids: &Arc<AtomicU64>,
+    out: &Arc<Mutex<UnixStream>>,
+    owned: &Arc<Mutex<Vec<(String, String)>>>,
+) -> Response {
+    match req.method.as_str() {
+        "pty_spawn" => {
+            let p = &req.params;
+            let pane_id = p
+                .get("paneId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let opts = SpawnOpts {
+                cwd: str_field(p, "cwd", "."),
+                command: str_field(p, "command", "bash"),
+                args: p
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                // Stamp the pane id so live_panes()/reattach() can find it again.
+                env: vec![("SWARM_PANE_ID".to_string(), pane_id.clone())],
+                cols: u16_field(p, "cols", 80),
+                rows: u16_field(p, "rows", 24),
+            };
+            let id = format!("pty-{}", ids.fetch_add(1, Ordering::Relaxed));
+            let frame_sink = Box::new(SocketFrameSink {
+                out: out.clone(),
+                pane_id: pane_id.clone(),
+            });
+            let event_sink = Arc::new(SocketEventSink { out: out.clone() });
+            match manager.spawn(id, opts, frame_sink, event_sink) {
+                Ok(SpawnResult { id, token }) => {
+                    owned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((id.clone(), token.clone()));
+                    Response::ok(req.id, serde_json::json!({ "id": id, "token": token }))
+                }
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "pty_list" => {
+            let panes: Vec<_> = manager
+                .live_panes()
+                .into_iter()
+                .map(|(pane_id, id)| serde_json::json!({ "paneId": pane_id, "id": id }))
+                .collect();
+            Response::ok(req.id, serde_json::json!({ "panes": panes }))
+        }
+        "pty_attach" => {
+            let pane_id = str_field(&req.params, "paneId", "");
+            let frame_sink = Box::new(SocketFrameSink {
+                out: out.clone(),
+                pane_id: pane_id.clone(),
+            });
+            match manager.reattach(&pane_id, frame_sink) {
+                Ok(SpawnResult { id, token }) => {
+                    owned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((id.clone(), token.clone()));
+                    Response::ok(req.id, serde_json::json!({ "id": id, "token": token }))
+                }
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "pty_write" => {
+            let id = str_field(&req.params, "id", "");
+            let token = str_field(&req.params, "token", "");
+            let data = str_field(&req.params, "data", "");
+            match manager.write(&id, &token, &data) {
+                Ok(()) => Response::ok(req.id, serde_json::Value::Null),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "pty_resize" => {
+            let id = str_field(&req.params, "id", "");
+            let token = str_field(&req.params, "token", "");
+            let cols = u16_field(&req.params, "cols", 80);
+            let rows = u16_field(&req.params, "rows", 24);
+            match manager.resize(&id, &token, cols, rows) {
+                Ok(()) => Response::ok(req.id, serde_json::Value::Null),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "pty_kill" => {
+            let id = str_field(&req.params, "id", "");
+            let token = str_field(&req.params, "token", "");
+            match manager.kill(&id, &token) {
+                Ok(()) => Response::ok(req.id, serde_json::Value::Null),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        other => Response::err(req.id, format!("unknown method: {other}")),
+    }
+}
+
+fn str_field(v: &serde_json::Value, key: &str, default: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn u16_field(v: &serde_json::Value, key: &str, default: u16) -> u16 {
+    v.get(key)
+        .and_then(|x| x.as_u64())
+        .map(|n| n.min(u16::MAX as u64) as u16)
+        .unwrap_or(default)
+}
+
+// ---------------------------------------------------------------------------
+// Bridge
+// ---------------------------------------------------------------------------
+
+/// Ensure a daemon is listening, launching a detached one if not, and return a
+/// connected stream. Polls briefly for the socket to come up after a launch.
+fn ensure_daemon() -> io::Result<UnixStream> {
+    let sock = daemon_socket_path()?;
+    if let Ok(s) = UnixStream::connect(&sock) {
+        return Ok(s);
+    }
+    spawn_detached_daemon()?;
+    // The daemon binds the socket within a few ms; poll up to ~2s.
+    for _ in 0..200 {
+        if let Ok(s) = UnixStream::connect(&sock) {
+            return Ok(s);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "daemon did not come up",
+    ))
+}
+
+/// Fork+exec `swarm-remote daemon` in a new session (`setsid`) so it outlives
+/// this bridge and the SSH session that started it.
+fn spawn_detached_daemon() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe()?;
+    let log = run_dir()?.join("daemon.log");
+    std::fs::create_dir_all(run_dir()?)?;
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)?;
+    let err = out.try_clone()?;
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    // SAFETY: setsid() in the child between fork and exec detaches it from the
+    // controlling terminal/session so an SSH disconnect (SIGHUP to the session)
+    // does not reap the daemon. No allocation or non-async-signal-safe work.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
+/// Bridge mode (`swarm-remote serve`): connect this process's stdio to the
+/// daemon socket. Frames flow client↔daemon transparently; the daemon keeps the
+/// PTYs when this bridge exits.
+pub fn run_bridge() -> io::Result<()> {
+    let sock = ensure_daemon()?;
+    let mut sock_read = sock.try_clone()?;
+    let mut sock_write = sock;
+
+    // stdin → socket. Over SSH, stdin half-close is not reliably propagated, so
+    // this thread normally lives until the process is killed by a real disconnect
+    // (SSH drop); the `shutdown` only fires on a clean local stdin EOF.
+    let pump_in = std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let _ = io::copy(&mut stdin, &mut sock_write);
+        let _ = sock_write.shutdown(std::net::Shutdown::Write);
+    });
+
+    // socket → stdout, flushing every chunk. `io::stdout()` is LINE-buffered:
+    // binary grid frames carry no newlines, so an `io::copy` would hold them in
+    // the buffer until it filled — the client would see nothing in real time.
+    // Flush each chunk so frames reach the canvas immediately.
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = sock_read.read(&mut buf)?;
+        if n == 0 {
+            break; // daemon closed the connection (e.g. on the client's request)
+        }
+        stdout.write_all(&buf[..n])?;
+        stdout.flush()?;
+    }
+    let _ = pump_in.join();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_paths_live_under_run_dir() {
+        // Path shape is stable regardless of HOME value.
+        std::env::set_var("HOME", "/home/tester");
+        assert_eq!(
+            daemon_socket_path().unwrap(),
+            PathBuf::from("/home/tester/.swarm-remote/run/daemon.sock")
+        );
+    }
+
+    #[test]
+    fn field_helpers_apply_defaults_and_clamp() {
+        let v = serde_json::json!({ "cols": 120, "command": "zsh", "big": 999999 });
+        assert_eq!(str_field(&v, "command", "bash"), "zsh");
+        assert_eq!(str_field(&v, "missing", "bash"), "bash");
+        assert_eq!(u16_field(&v, "cols", 80), 120);
+        assert_eq!(u16_field(&v, "missing", 24), 24);
+        // Out-of-range is clamped, not wrapped.
+        assert_eq!(u16_field(&v, "big", 24), u16::MAX);
+    }
+}

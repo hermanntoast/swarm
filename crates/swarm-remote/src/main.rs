@@ -8,12 +8,20 @@
 
 use std::io;
 
+mod daemon;
 mod serve;
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("serve") => serve::serve_stdio(),
+        // `serve` is the SSH-invoked bridge: it ensures the persistent daemon is
+        // running and pipes this process's stdio to it, so PTYs outlive the SSH
+        // connection. `daemon` is the long-lived process the bridge launches.
+        Some("serve") => daemon::run_bridge(),
+        Some("daemon") => daemon::run_daemon(),
+        // Direct (no-daemon) stdio serve — protocol debugging only; PTYs do not
+        // survive disconnect on this path.
+        Some("serve-direct") => serve::serve_stdio(),
         // The bootstrap probes this to decide whether the on-server binary
         // matches the bundled build before exec'ing it.
         Some("--version") | Some("-V") => {

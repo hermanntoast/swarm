@@ -16,6 +16,9 @@ path = "src/main.rs"
 swarm-core = { path = "../swarm-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Unix daemonization: setsid() so the persistent daemon outlives the SSH bridge
+# (and the ssh session) that first launched it.
+libc = "0.2"
 
 [features]
 # git (libgit2) on by default for the full helper. Build the transport-only
