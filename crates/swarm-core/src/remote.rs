@@ -13,8 +13,18 @@
 //! control socket. Wrapping the system `ssh` means the user's `~/.ssh/config`
 //! (ProxyJump, IdentityFile, agent, known_hosts) applies for free.
 
+use crate::rpc::{
+    encode_frame, FrameDecoder, FrameKind, Hello, PtyFramePayload, Request, Response,
+};
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 /// An SSH destination: a `~/.ssh/config` host alias or a `user@host` string.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +181,295 @@ pub fn needs_upload(local_sha: &str, remote_sha: Option<&str>) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// RpcClient: the local-side driver for one duplex transport to a swarm-remote
+// daemon/bridge. Generic over the read/write halves so it works over an SSH
+// `ssh -- swarm-remote serve` pipe (the real transport) or a `UnixStream::pair`
+// in tests — anything that is `Read`/`Write`.
+// ---------------------------------------------------------------------------
+
+/// The pending-call map: a correlated `Response` is delivered back to the
+/// blocked `call()` through its one-shot sender, keyed by the request id.
+type Pending = Arc<Mutex<HashMap<u64, Sender<Response>>>>;
+
+/// A concurrent RPC client over a single duplex transport.
+///
+/// `start` performs the [`Hello`] handshake synchronously, then spawns a reader
+/// thread that demultiplexes the server's frames: `Control` → a [`Response`]
+/// routed back to the matching [`call`](RpcClient::call); `PtyFrame` → the
+/// `on_pty_frame` callback; `Event` → the `on_event` callback. The writer is
+/// shared behind a `Mutex`, so `call` is safe to invoke from many threads at
+/// once.
+///
+/// Shutdown: dropping the client drops the writer (`Arc<Mutex<W>>`), so once the
+/// last clone is gone the transport's write half closes; for a pipe transport
+/// that gives the peer EOF and unblocks the reader thread, which `join`s on drop.
+/// When the reader thread ends (EOF or a protocol error) every still-pending
+/// `call` is failed (its sender is dropped, so the blocked `recv` returns `Err`)
+/// rather than hanging forever.
+pub struct RpcClient<W: Write + Send + 'static> {
+    writer: Arc<Mutex<W>>,
+    pending: Pending,
+    next_id: Arc<AtomicU64>,
+    /// Reader thread handle, taken in `Drop` to join after the writer closes.
+    reader: Option<JoinHandle<()>>,
+    /// The helper version the server reported in its Hello (diagnostics only).
+    peer_helper_version: String,
+}
+
+impl<W: Write + Send + 'static> RpcClient<W> {
+    /// Open a client over `reader`/`writer`: send our Hello, read and verify the
+    /// peer's Hello, then spawn the demultiplexing reader thread.
+    ///
+    /// Returns `Err` if the handshake can't be written/read, the first frame is
+    /// not a Control Hello, or the peer's RPC version is incompatible.
+    pub fn start<R, FP, FE>(
+        mut reader: R,
+        writer: W,
+        on_pty_frame: FP,
+        on_event: FE,
+    ) -> io::Result<Self>
+    where
+        R: Read + Send + 'static,
+        FP: Fn(String, Vec<u8>) + Send + 'static,
+        FE: Fn(serde_json::Value) + Send + 'static,
+    {
+        let writer = Arc::new(Mutex::new(writer));
+
+        // Send our Hello first (the wire convention: first Control frame each
+        // direction is the Hello).
+        let hello = Hello::current(format!("swarm-core/{}", env!("CARGO_PKG_VERSION")));
+        let hello_payload = serde_json::to_vec(&hello).map_err(io_other)?;
+        {
+            let mut w = writer.lock();
+            w.write_all(&encode_frame(FrameKind::Control, &hello_payload))?;
+            w.flush()?;
+        }
+
+        // Read exactly the first Control frame for the peer Hello. Any bytes read
+        // past that frame stay buffered in this decoder, which we then hand to the
+        // reader thread so no frame is lost.
+        let mut dec = FrameDecoder::new();
+        let mut buf = [0u8; 8192];
+        let peer_helper_version = loop {
+            match dec.next_frame().map_err(io_other)? {
+                Some((FrameKind::Control, payload)) => {
+                    let peer: Hello = serde_json::from_slice(&payload).map_err(io_other)?;
+                    peer.check_compatible().map_err(io_other)?;
+                    break peer.helper_version;
+                }
+                // A non-Control frame before the Hello is a protocol violation.
+                Some((kind, _)) => {
+                    return Err(io_other(format!(
+                        "expected Control Hello, got frame kind {kind:?}"
+                    )));
+                }
+                None => {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "transport closed before the Hello handshake",
+                        ));
+                    }
+                    dec.push(&buf[..n]);
+                }
+            }
+        };
+
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let next_id = Arc::new(AtomicU64::new(1));
+
+        let reader_pending = pending.clone();
+        let handle = std::thread::spawn(move || {
+            reader_loop(reader, dec, reader_pending, on_pty_frame, on_event);
+        });
+
+        Ok(Self {
+            writer,
+            pending,
+            next_id,
+            reader: Some(handle),
+            peer_helper_version,
+        })
+    }
+
+    /// The helper version the server reported in its Hello (diagnostics only).
+    pub fn peer_helper_version(&self) -> &str {
+        &self.peer_helper_version
+    }
+
+    /// Issue a unary `method` call with JSON `params` and block until the
+    /// correlated [`Response`] arrives. Returns an `io::Error` (never hangs) if
+    /// the reader thread has died — the registered sender is dropped on the
+    /// reader's exit, so the `recv` wakes with `Err`.
+    pub fn call(&self, method: &str, params: serde_json::Value) -> io::Result<Response> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = channel::<Response>();
+        // Register before writing so a fast reply can never race ahead of the
+        // pending entry.
+        self.pending.lock().insert(id, tx);
+
+        let req = Request {
+            id,
+            method: method.to_string(),
+            params,
+        };
+        let payload = match serde_json::to_vec(&req) {
+            Ok(p) => p,
+            Err(e) => {
+                self.pending.lock().remove(&id);
+                return Err(io_other(e));
+            }
+        };
+        let frame = encode_frame(FrameKind::Control, &payload);
+        if let Err(e) = {
+            let mut w = self.writer.lock();
+            w.write_all(&frame).and_then(|()| w.flush())
+        } {
+            self.pending.lock().remove(&id);
+            return Err(e);
+        }
+
+        // Block for the reply. A dropped sender (reader thread gone) yields `Err`,
+        // which we map to a broken-pipe error rather than hang forever.
+        rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "rpc connection closed before a response arrived",
+            )
+        })
+    }
+
+    /// Spawn a PTY on the remote. `command`/`args` run under the remote login
+    /// shell; the server stamps `pane_id` so it can be re-attached later.
+    pub fn pty_spawn(
+        &self,
+        pane_id: &str,
+        cwd: &str,
+        command: &str,
+        args: Vec<String>,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<Response> {
+        self.call(
+            "pty_spawn",
+            serde_json::json!({
+                "paneId": pane_id,
+                "cwd": cwd,
+                "command": command,
+                "args": args,
+                "cols": cols,
+                "rows": rows,
+            }),
+        )
+    }
+
+    /// Write `data` to a live PTY (gated by its sealed `token`).
+    pub fn pty_write(&self, id: &str, token: &str, data: &str) -> io::Result<Response> {
+        self.call(
+            "pty_write",
+            serde_json::json!({ "id": id, "token": token, "data": data }),
+        )
+    }
+
+    /// List the live panes the daemon is holding.
+    pub fn pty_list(&self) -> io::Result<Response> {
+        self.call("pty_list", serde_json::json!({}))
+    }
+
+    /// Re-attach the transport's frame sink to an existing pane (after a
+    /// reconnect). Returns the pane's `{id, token}`.
+    pub fn pty_attach(&self, pane_id: &str) -> io::Result<Response> {
+        self.call("pty_attach", serde_json::json!({ "paneId": pane_id }))
+    }
+
+    /// Resize a live PTY (gated by its sealed `token`).
+    pub fn pty_resize(&self, id: &str, token: &str, cols: u16, rows: u16) -> io::Result<Response> {
+        self.call(
+            "pty_resize",
+            serde_json::json!({ "id": id, "token": token, "cols": cols, "rows": rows }),
+        )
+    }
+
+    /// Kill a live PTY (gated by its sealed `token`).
+    pub fn pty_kill(&self, id: &str, token: &str) -> io::Result<Response> {
+        self.call("pty_kill", serde_json::json!({ "id": id, "token": token }))
+    }
+}
+
+impl<W: Write + Send + 'static> Drop for RpcClient<W> {
+    fn drop(&mut self) {
+        // Dropping the writer Arc closes the transport's write half once the last
+        // clone is gone, giving the peer EOF so the reader thread can finish. We
+        // can't shut down the generic `W` directly, so for a pipe transport this
+        // EOF is what unblocks the read; then we join.
+        if let Some(handle) = self.reader.take() {
+            // Best-effort: a reader still blocked on a transport that never EOFs
+            // (no peer close) would make this join hang. Real transports here
+            // (SSH pipe / UnixStream) close on the peer side, so this returns.
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Build a generic `io::Error` from any displayable error (serde/protocol).
+fn io_other<E: std::fmt::Display>(e: E) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+/// The reader thread: demultiplex frames until EOF/error, then fail every
+/// still-pending call by dropping the pending map (which drops every sender).
+fn reader_loop<R, FP, FE>(
+    mut reader: R,
+    mut dec: FrameDecoder,
+    pending: Pending,
+    on_pty_frame: FP,
+    on_event: FE,
+) where
+    R: Read,
+    FP: Fn(String, Vec<u8>),
+    FE: Fn(serde_json::Value),
+{
+    let mut buf = [0u8; 8192];
+    'outer: loop {
+        // Drain every whole frame currently buffered before reading more.
+        loop {
+            match dec.next_frame() {
+                Ok(Some((FrameKind::Control, payload))) => {
+                    if let Ok(resp) = serde_json::from_slice::<Response>(&payload) {
+                        if let Some(tx) = pending.lock().remove(&resp.id) {
+                            // Receiver gone (caller dropped) is fine — ignore.
+                            let _ = tx.send(resp);
+                        }
+                    }
+                }
+                Ok(Some((FrameKind::PtyFrame, payload))) => {
+                    if let Some(p) = PtyFramePayload::decode(&payload) {
+                        on_pty_frame(p.pane_id, p.frame);
+                    }
+                }
+                Ok(Some((FrameKind::Event, payload))) => {
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                        on_event(value);
+                    }
+                }
+                Ok(None) => break,
+                // A protocol violation is fatal: stop and fail pending calls.
+                Err(_) => break 'outer,
+            }
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => dec.push(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    // Drop every pending sender so blocked `call`s wake with an Err instead of
+    // hanging. The lock guard drops the map's senders as we clear it.
+    pending.lock().clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +611,200 @@ mod tests {
             !needs_upload(local, Some("ABC123")),
             "hash compare is case-insensitive"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // RpcClient tests. Self-contained: a UnixStream pair stands in for the SSH
+    // pipe, and a mock-server thread speaks the rpc primitives directly — no
+    // ssh, no swarm-remote binary.
+    // -----------------------------------------------------------------------
+
+    use crate::rpc::{
+        encode_frame, FrameDecoder, FrameKind, Hello, PtyFramePayload, Request, Response,
+    };
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Collected `(pane_id, grid bytes)` from the `on_pty_frame` callback.
+    type CapturedFrames = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// Read exactly the next whole frame from `stream`, refilling the decoder as
+    /// needed. `None` on EOF before a frame completes.
+    fn read_frame(stream: &mut UnixStream, dec: &mut FrameDecoder) -> Option<(FrameKind, Vec<u8>)> {
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(frame) = dec.next_frame().expect("decode") {
+                return Some(frame);
+            }
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            dec.push(&buf[..n]);
+        }
+    }
+
+    fn write_control(stream: &mut UnixStream, payload: &[u8]) {
+        stream
+            .write_all(&encode_frame(FrameKind::Control, payload))
+            .expect("write control");
+        stream.flush().expect("flush");
+    }
+
+    #[test]
+    fn client_handshakes_calls_and_routes_pushed_frames_and_events() {
+        let (client_io, server_io) = UnixStream::pair().expect("socketpair");
+        let server = std::thread::spawn(move || {
+            let mut srv = server_io;
+            // Server speaks first: its Hello.
+            write_control(
+                &mut srv,
+                &serde_json::to_vec(&Hello::current("mock")).unwrap(),
+            );
+            let mut dec = FrameDecoder::new();
+            // Read the client Hello and verify it.
+            let (kind, payload) = read_frame(&mut srv, &mut dec).expect("client hello");
+            assert_eq!(kind, FrameKind::Control);
+            let peer: Hello = serde_json::from_slice(&payload).unwrap();
+            peer.check_compatible().expect("compatible");
+
+            // Read one Request, assert it's the pty_spawn we sent.
+            let (kind, payload) = read_frame(&mut srv, &mut dec).expect("request");
+            assert_eq!(kind, FrameKind::Control);
+            let req: Request = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(req.method, "pty_spawn");
+            assert_eq!(req.params["paneId"], "pane-1");
+            assert_eq!(req.params["command"], "bash");
+            assert_eq!(req.params["cols"], 80);
+
+            // Push a PtyFrame and an Event (out-of-band, before the response, to
+            // prove the demux doesn't depend on ordering).
+            let pty = PtyFramePayload {
+                pane_id: "pane-1".to_string(),
+                frame: vec![1, 2, 3, 0xff],
+            }
+            .encode();
+            srv.write_all(&encode_frame(FrameKind::PtyFrame, &pty))
+                .unwrap();
+            let ev =
+                serde_json::to_vec(&serde_json::json!({ "type": "title", "title": "hi" })).unwrap();
+            srv.write_all(&encode_frame(FrameKind::Event, &ev)).unwrap();
+
+            // Reply ok with the request's id.
+            let resp = Response::ok(req.id, serde_json::json!({ "id": "pty-1", "token": "tok" }));
+            write_control(&mut srv, &serde_json::to_vec(&resp).unwrap());
+
+            // Drop the socket to EOF the client's reader thread. (A bidirectional
+            // `UnixStream::try_clone` shares the fd, so the client dropping only
+            // its writer clone wouldn't close the connection — the real transport
+            // has independent stdin/stdout halves. The daemon likewise shuts the
+            // socket down explicitly; here dropping `srv` is the equivalent.)
+        });
+
+        let reader = client_io.try_clone().expect("clone read half");
+        let writer = client_io;
+
+        let pty_frames: CapturedFrames = Arc::new(Mutex::new(Vec::new()));
+        let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let pf = pty_frames.clone();
+        let ev = events.clone();
+
+        let client = RpcClient::start(
+            reader,
+            writer,
+            move |pane_id, frame| pf.lock().unwrap().push((pane_id, frame)),
+            move |value| ev.lock().unwrap().push(value),
+        )
+        .expect("handshake");
+        assert_eq!(client.peer_helper_version(), "mock");
+
+        let resp = client
+            .pty_spawn("pane-1", ".", "bash", vec![], 80, 24)
+            .expect("call");
+        assert!(resp.err.is_none());
+        assert_eq!(resp.ok.as_ref().unwrap()["id"], "pty-1");
+        assert_eq!(resp.ok.as_ref().unwrap()["token"], "tok");
+
+        // The pushed frame/event reach the callbacks. They arrive on the reader
+        // thread, so poll briefly for them to land.
+        let mut tries = 0;
+        loop {
+            if !pty_frames.lock().unwrap().is_empty() && !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tries += 1;
+            assert!(tries < 200, "callbacks never fired");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let frames = pty_frames.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, "pane-1");
+        assert_eq!(frames[0].1, vec![1, 2, 3, 0xff]);
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0]["type"], "title");
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn start_rejects_a_version_mismatched_hello() {
+        let (client_io, server_io) = UnixStream::pair().expect("socketpair");
+        let server = std::thread::spawn(move || {
+            let mut srv = server_io;
+            // A Hello one RPC version ahead — the client must refuse it.
+            let bad = Hello {
+                rpc_version: crate::rpc::RPC_VERSION + 1,
+                helper_version: "too-new".into(),
+            };
+            write_control(&mut srv, &serde_json::to_vec(&bad).unwrap());
+            // Drain whatever the client wrote before it bailed.
+            let mut sink = [0u8; 64];
+            let _ = srv.read(&mut sink);
+        });
+
+        let reader = client_io.try_clone().expect("clone");
+        let writer = client_io;
+        let res = RpcClient::start(reader, writer, |_, _| {}, |_| {});
+        assert!(res.is_err(), "mismatched Hello must fail start()");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn call_after_server_close_errors_without_hanging() {
+        let (client_io, server_io) = UnixStream::pair().expect("socketpair");
+        let server = std::thread::spawn(move || {
+            let mut srv = server_io;
+            write_control(
+                &mut srv,
+                &serde_json::to_vec(&Hello::current("mock")).unwrap(),
+            );
+            // Read the client Hello, then close — every later call must error.
+            let mut dec = FrameDecoder::new();
+            let _ = read_frame(&mut srv, &mut dec);
+            // Dropping `srv` here closes the connection (EOF to the client).
+        });
+
+        let reader = client_io.try_clone().expect("clone");
+        let writer = client_io;
+        let client = RpcClient::start(reader, writer, |_, _| {}, |_| {}).expect("handshake");
+        server.join().unwrap();
+
+        // Run the call on a worker thread guarded by a timeout so a regression
+        // (a hang) fails the test instead of wedging the suite.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = client.pty_list();
+            let _ = done_tx.send(r.is_err());
+        });
+        match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(is_err) => assert!(is_err, "call after close must return Err"),
+            Err(RecvTimeoutError::Timeout) => panic!("call hung after server close"),
+            Err(RecvTimeoutError::Disconnected) => panic!("worker thread vanished"),
+        }
     }
 }
