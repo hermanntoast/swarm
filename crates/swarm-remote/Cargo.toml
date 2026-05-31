@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "swarm-remote"
+version = "0.6.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Headless swarm backend that runs on a remote server and serves the desktop app over an SSH RPC transport."
+
+[[bin]]
+name = "swarm-remote"
+path = "src/main.rs"
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Static, dependency-light binary for dropping onto an arbitrary Linux server.
+# (The musl target additionally needs swarm-core's `vendored-libgit2` feature; CI
+# wires that for x86_64-unknown-linux-musl. Native gnu builds work as-is.)
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
