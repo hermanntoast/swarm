@@ -1,0 +1,39 @@
+[package]
+name = "swarm-core"
+version = "0.6.0"
+description = "Tauri-free backend core for swarm: terminal emulation, git/github, agent session capture, filesystem watching."
+license = "GPL-3.0-or-later"
+edition = "2021"
+rust-version = "1.77"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Git: libgit2 bindings — worktrees, status, diffs, branches. No shelling out to `git`.
+git2 = { version = "0.21", default-features = false }
+# Cross-platform PTY for streaming agent terminals.
+portable-pty = "0.9"
+parking_lot = "0.12"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+# Constant-time byte comparison for PTY sealed-token equality. A `==` on a
+# String would let a hostile webview learn the token by timing prefix matches.
+subtle = "2"
+# URL parsing for the external-URL scheme guard.
+url = "2"
+base64 = "0.22"
+dirs = "6"
+# Codex hook-trust: SHA-256 of the hook identity (matches Codex's trust scheme) and
+# safe TOML editing of its config.toml (features flag + hooks.state trust table).
+sha2 = "0.10"
+toml = "0.8"
+alacritty_terminal = "0.26.0"
+# Event-driven filesystem watching (FSEvents/inotify/kqueue) — replaces interval
+# polling for agent notifications and live git-status refresh.
+notify = "8"
+
+[features]
+# Statically link libgit2 (for the musl target, where a system libgit2 isn't
+# available). OFF by default — the desktop build links the system/bundled libgit2
+# the same way it did before this crate was split out.
+vendored-libgit2 = ["git2/vendored-libgit2"]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Terminal core: real VT emulation via the Alacritty engine, one `Term` per
 //! session. PTY bytes are parsed in Rust; the frontend only paints the cell
-//! grid we stream over a Tauri `Channel` — no xterm.js, no TUI scraping.
+//! grid we stream over a [`FrameSink`] — no xterm.js, no TUI scraping.
 
 use crate::error::{AppError, AppResult};
 use crate::osc::{parse_notifications, NotifState};
@@ -19,28 +19,23 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
-use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter};
-
-/// Grid frames travel as raw bytes (`InvokeResponseBody::Raw`), not JSON — see
-/// `encode` for the layout. A `Serialize` channel would emit a number array.
-pub type UpdateChannel = Channel<InvokeResponseBody>;
 
 /// Sink for encoded grid frames. The terminal core only ever routes already-
-/// encoded wire bytes (`encode`), never the typed `WireUpdate`. The local impl
-/// ([`TauriFrameSink`]) writes them to a Tauri `Channel`; a future remote impl
-/// relays the same bytes over the SSH RPC transport. This is the seam that lets
-/// the unchanged core run on a remote helper.
+/// encoded wire bytes (`encode`), never the typed `WireUpdate`. The desktop
+/// impl (`TauriFrameSink` in `src-tauri`) writes them to a Tauri `Channel`; a
+/// future remote impl relays the same bytes over the SSH RPC transport. This is
+/// the seam that lets the unchanged core run on a remote helper.
 pub trait FrameSink: Send + Sync {
     fn send_frame(&self, bytes: Vec<u8>);
 }
 
 /// A terminal-originated event destined for the UI. Carrying these as a typed
 /// enum (instead of `AppHandle::emit` calls scattered through the core) lets a
-/// remote helper relay them over the RPC event channel, while the local impl
-/// ([`TauriEventSink`]) emits them as Tauri events with the exact same names and
-/// payload shapes. Device-query replies (`Event::PtyWrite`) are deliberately NOT
-/// here: they go straight back to the PTY input channel, not to the UI.
+/// remote helper relay them over the RPC event channel, while the desktop impl
+/// (`TauriEventSink` in `src-tauri`) emits them as Tauri events with the exact
+/// same names and payload shapes. Device-query replies (`Event::PtyWrite`) are
+/// deliberately NOT here: they go straight back to the PTY input channel, not
+/// to the UI.
 pub enum TermEvent {
     /// OSC 0/2 window title → `term:title { id, title }`.
     Title { id: String, title: String },
@@ -61,67 +56,10 @@ pub enum TermEvent {
 }
 
 /// Sink for [`TermEvent`]s. See [`TermEvent`] for the per-variant wire mapping.
+/// The desktop impl (`TauriEventSink` in `src-tauri`) emits them as Tauri events;
+/// a remote impl relays them over the RPC event channel.
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: TermEvent);
-}
-
-/// Local [`FrameSink`] backed by a Tauri `Channel`. The channel is swapped on
-/// `attach`/`reattach` (a remount re-binds a fresh channel while the PTY lives
-/// on), so the session keeps the boxed sink behind a lock.
-struct TauriFrameSink {
-    chan: UpdateChannel,
-}
-
-impl FrameSink for TauriFrameSink {
-    fn send_frame(&self, bytes: Vec<u8>) {
-        // Ignore send errors: a detached (unmounted) channel just means the pane
-        // is hidden; the render loop ends only when the PTY closes.
-        let _ = self.chan.send(InvokeResponseBody::Raw(bytes));
-    }
-}
-
-/// Local [`EventSink`] backed by a Tauri `AppHandle`. Preserves the exact event
-/// names and JSON payload shapes the frontend listens for.
-struct TauriEventSink {
-    app: AppHandle,
-}
-
-impl EventSink for TauriEventSink {
-    fn emit(&self, event: TermEvent) {
-        match event {
-            TermEvent::Title { id, title } => {
-                let _ = self.app.emit(
-                    "term:title",
-                    serde_json::json!({ "id": id, "title": title }),
-                );
-            }
-            TermEvent::Clipboard { id, text } => {
-                let _ = self.app.emit(
-                    "term:clipboard",
-                    serde_json::json!({ "id": id, "text": text }),
-                );
-            }
-            TermEvent::Exit { id, code } => {
-                let _ = self
-                    .app
-                    .emit("pty:exit", serde_json::json!({ "id": id, "code": code }));
-            }
-            TermEvent::Notify { id, title, body } => {
-                // `source` flags the untrusted origin: this text came from a PTY's
-                // OSC sequence (any program in the terminal can emit it), so the UI
-                // labels it and never treats the body as actionable.
-                let _ = self.app.emit(
-                    "term:notify",
-                    serde_json::json!({ "id": id, "title": title, "body": body, "source": "terminal" }),
-                );
-            }
-            TermEvent::Attention { id } => {
-                let _ = self
-                    .app
-                    .emit("term:attention", serde_json::json!({ "id": id }));
-            }
-        }
-    }
 }
 
 const FG: i32 = 256; // NamedColor::Foreground
@@ -637,7 +575,7 @@ fn build_command(opts: &SpawnOpts) -> CommandBuilder {
 /// We compare on the basename so both `claude` and `/usr/local/bin/claude` pass,
 /// and an empty string never does. Combined with the strict env allowlist in
 /// `spawn`, this closes the renderer → arbitrary local process gap.
-pub(crate) fn is_allowed_command(cmd: &str) -> bool {
+pub fn is_allowed_command(cmd: &str) -> bool {
     let base = std::path::Path::new(cmd)
         .file_name()
         .and_then(|n| n.to_str())
@@ -661,10 +599,10 @@ pub(crate) fn is_allowed_command(cmd: &str) -> bool {
 impl TerminalManager {
     pub fn spawn(
         &self,
-        app: AppHandle,
         id: String,
         opts: SpawnOpts,
-        on_update: UpdateChannel,
+        frame_sink: Box<dyn FrameSink>,
+        event_sink: Arc<dyn EventSink>,
     ) -> AppResult<SpawnResult> {
         // The frontend stamps every PTY with its stable pane id; reading it back
         // lets us tie this session to a pane (see `Session::pane_id`).
@@ -759,9 +697,10 @@ impl TerminalManager {
             lines: rows as usize,
         }));
         // One event sink for this session, shared by the emulator proxy and the
-        // reader/render threads. The local impl emits Tauri events; this is the
-        // seam a remote helper swaps for an RPC relay.
-        let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink { app: app.clone() });
+        // reader/render threads. The caller supplies it (the desktop app a Tauri
+        // emitter, a remote helper an RPC relay) — the core never names a concrete
+        // sink.
+        let sink: Arc<dyn EventSink> = event_sink;
         let proxy = Proxy {
             tx: input_tx.clone(),
             sink: sink.clone(),
@@ -776,8 +715,7 @@ impl TerminalManager {
             proxy,
         )));
         let visible = Arc::new(AtomicBool::new(true));
-        let chan: Arc<Mutex<Box<dyn FrameSink>>> =
-            Arc::new(Mutex::new(Box::new(TauriFrameSink { chan: on_update })));
+        let chan: Arc<Mutex<Box<dyn FrameSink>>> = Arc::new(Mutex::new(frame_sink));
         // Mint the sealed token here, while the session is still being assembled
         // — every mutating IPC will compare against this token byte-for-byte.
         let token = uuid::Uuid::new_v4().to_string();
@@ -1087,13 +1025,13 @@ impl TerminalManager {
     /// component remounts in the same page (the PTY kept running while it was
     /// unmounted). Cross-page (post-reload) reattach takes the separate
     /// `reattach` path so the token can rotate.
-    pub fn attach(&self, id: &str, token: &str, on_update: UpdateChannel) -> AppResult<()> {
+    pub fn attach(&self, id: &str, token: &str, frame_sink: Box<dyn FrameSink>) -> AppResult<()> {
         let guard = self.sessions.lock();
         let session = guard
             .get(id)
             .ok_or_else(|| AppError::NotFound(format!("terminal '{id}' not found")))?;
         check_token(session, token)?;
-        *session.chan.lock() = Box::new(TauriFrameSink { chan: on_update });
+        *session.chan.lock() = frame_sink;
         session.visible.store(true, Ordering::Release);
         let update = {
             let mut t = session.term.lock();
@@ -1110,7 +1048,11 @@ impl TerminalManager {
     /// pre-reload page's token can no longer write), and pushes a full frame.
     /// Returns the fresh `(id, token)`; `NotFound` when no live PTY backs that
     /// pane (the caller then spawns from scratch).
-    pub fn reattach(&self, pane_id: &str, on_update: UpdateChannel) -> AppResult<SpawnResult> {
+    pub fn reattach(
+        &self,
+        pane_id: &str,
+        frame_sink: Box<dyn FrameSink>,
+    ) -> AppResult<SpawnResult> {
         let mut guard = self.sessions.lock();
         // Find the live session for this pane (there can only be one — `spawn`
         // reaps a stale pane match before inserting).
@@ -1135,7 +1077,7 @@ impl TerminalManager {
             )));
         };
         session.token = new_token.clone();
-        *session.chan.lock() = Box::new(TauriFrameSink { chan: on_update });
+        *session.chan.lock() = frame_sink;
         session.visible.store(true, Ordering::Release);
         let update = {
             let mut t = session.term.lock();

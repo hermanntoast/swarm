@@ -3983,6 +3983,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "swarm-core",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
@@ -3991,6 +3992,27 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tauri-winrt-notification",
+ "thiserror 2.0.18",
+ "toml 0.8.2",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "swarm-core"
+version = "0.6.0"
+dependencies = [
+ "alacritty_terminal",
+ "base64 0.22.1",
+ "dirs",
+ "git2",
+ "notify",
+ "parking_lot",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
  "thiserror 2.0.18",
  "toml 0.8.2",
  "url",

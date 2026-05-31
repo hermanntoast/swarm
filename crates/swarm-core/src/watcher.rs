@@ -18,41 +18,20 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 
 const GIT_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// Sink for watcher-originated UI events. Carrying these behind a trait (instead
 /// of `AppHandle::emit` calls inside the watcher threads) lets a remote helper
-/// relay them over the RPC event channel; the local impl ([`TauriWatchSink`])
-/// emits them as Tauri events with the exact same names and payload shapes. This
-/// is the watcher half of the remote-backend seam (mirrors terminal's EventSink).
+/// relay them over the RPC event channel; the desktop impl (`TauriWatchSink` in
+/// `src-tauri`) emits them as Tauri events with the exact same names and payload
+/// shapes. This is the watcher half of the remote-backend seam (mirrors
+/// terminal's EventSink).
 pub trait WatchSink: Send + Sync {
     /// An agent appended to its event file → `pane:notify { paneId, body }`.
     fn pane_notify(&self, pane_id: &str, body: &str);
     /// A worktree changed (debounced) → `fs:changed { workspaceId, gitMeta }`.
     fn fs_changed(&self, workspace_id: &str, git_meta: bool);
-}
-
-/// Local [`WatchSink`] backed by a Tauri `AppHandle`. Preserves the exact event
-/// names and JSON payload shapes the frontend listens for.
-struct TauriWatchSink {
-    app: AppHandle,
-}
-
-impl WatchSink for TauriWatchSink {
-    fn pane_notify(&self, pane_id: &str, body: &str) {
-        let _ = self.app.emit(
-            "pane:notify",
-            serde_json::json!({ "paneId": pane_id, "body": body }),
-        );
-    }
-    fn fs_changed(&self, workspace_id: &str, git_meta: bool) {
-        let _ = self.app.emit(
-            "fs:changed",
-            serde_json::json!({ "workspaceId": workspace_id, "gitMeta": git_meta }),
-        );
-    }
 }
 
 /// True when `p` lies under `<root>/.git/` — used by the worktree watcher to
@@ -115,7 +94,7 @@ fn bump_dedup(last: &mut HashMap<String, String>, name: &str, body: &str) -> boo
 impl WatcherManager {
     /// Start the global agent-events watcher. Pre-existing files don't fire events
     /// (no change), so there's no startup spam and no need for a "first run" guard.
-    pub fn start_events(&self, app: AppHandle, dir: std::path::PathBuf) -> AppResult<()> {
+    pub fn start_events(&self, sink: Arc<dyn WatchSink>, dir: std::path::PathBuf) -> AppResult<()> {
         std::fs::create_dir_all(&dir)?;
         let (tx, rx) = mpsc::channel();
         let mut watcher = notify::recommended_watcher(move |res| {
@@ -126,7 +105,6 @@ impl WatcherManager {
             .watch(&dir, RecursiveMode::NonRecursive)
             .map_err(|e| AppError::Other(e.to_string()))?;
 
-        let sink: Arc<dyn WatchSink> = Arc::new(TauriWatchSink { app });
         std::thread::spawn(move || {
             // Dedup identical content per pane so one logical notification (which
             // can arrive as several create/modify events) emits once.
@@ -161,7 +139,7 @@ impl WatcherManager {
     /// addition to the always-emitted status refresh.
     pub fn watch_worktree(
         &self,
-        app: AppHandle,
+        sink: Arc<dyn WatchSink>,
         workspace_id: String,
         path: String,
     ) -> AppResult<()> {
@@ -176,7 +154,6 @@ impl WatcherManager {
 
         let emit_id = workspace_id.clone();
         let root: PathBuf = PathBuf::from(&path);
-        let sink: Arc<dyn WatchSink> = Arc::new(TauriWatchSink { app });
         std::thread::spawn(move || loop {
             // Block for the first event, then coalesce the burst: keep draining
             // until the tree has been quiet for the debounce window, then emit once.

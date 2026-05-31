@@ -1,26 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-mod agent_hooks;
-mod agent_session;
-mod agents;
-mod error;
-mod fsperm;
-mod git;
-mod github;
-mod guard;
 #[cfg(target_os = "macos")]
 mod macos_notify;
-mod notify_helper;
-mod osc;
-mod terminal;
-mod watcher;
+mod tauri_sinks;
+
+// The backend logic lives in the Tauri-free `swarm-core` crate. Re-import its
+// modules under bare names so the ~87 `git::`/`error::`/`terminal::`/… call sites
+// below stay unchanged after the extraction.
+use swarm_core::{
+    agent_hooks, agent_session, agents, error, fsperm, git, github, guard, notify_helper, terminal,
+    watcher,
+};
 
 use error::AppResult;
 use guard::WorkspaceRegistry;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use terminal::{SpawnOpts, SpawnResult, TerminalManager, UpdateChannel};
-use watcher::WatcherManager;
+use tauri_sinks::{TauriEventSink, TauriFrameSink, TauriWatchSink, UpdateChannel};
+use terminal::{FrameSink, SpawnOpts, SpawnResult, TerminalManager};
+use watcher::{WatchSink, WatcherManager};
 
 /// Run a blocking git/github call on Tauri's blocking pool. Sync `#[tauri::command]`s
 /// run on the main thread and would freeze the UI on a slow libgit2 walk or a `gh`
@@ -860,7 +858,10 @@ fn pty_spawn(
     }
     reg.ensure_within_root(&opts.cwd)?;
     let id = uuid::Uuid::new_v4().to_string();
-    state.spawn(app, id, opts, on_update)
+    let frame_sink: Box<dyn FrameSink> = Box::new(TauriFrameSink { chan: on_update });
+    let event_sink: std::sync::Arc<dyn terminal::EventSink> =
+        std::sync::Arc::new(TauriEventSink { app });
+    state.spawn(id, opts, frame_sink, event_sink)
 }
 
 /// Re-bind a still-running PTY in the SAME page (a pane component remounted).
@@ -875,7 +876,8 @@ fn pty_attach(
     token: String,
     on_update: UpdateChannel,
 ) -> AppResult<()> {
-    state.attach(&id, &token, on_update)
+    let frame_sink: Box<dyn FrameSink> = Box::new(TauriFrameSink { chan: on_update });
+    state.attach(&id, &token, frame_sink)
 }
 
 /// Cross-page reattach for a webview that just reloaded: bind to the PTY
@@ -890,7 +892,8 @@ fn pty_reattach(
     pane_id: String,
     on_update: UpdateChannel,
 ) -> AppResult<SpawnResult> {
-    state.reattach(&pane_id, on_update)
+    let frame_sink: Box<dyn FrameSink> = Box::new(TauriFrameSink { chan: on_update });
+    state.reattach(&pane_id, frame_sink)
 }
 
 #[tauri::command]
@@ -954,7 +957,8 @@ fn watch_worktree(
     path: String,
 ) -> AppResult<()> {
     let path = ensured(&reg, &path)?;
-    state.watch_worktree(app, workspace_id, path)
+    let sink: std::sync::Arc<dyn WatchSink> = std::sync::Arc::new(TauriWatchSink { app });
+    state.watch_worktree(sink, workspace_id, path)
 }
 
 #[tauri::command]
@@ -1196,7 +1200,10 @@ pub fn run() {
             if let Some(home) = dirs::home_dir() {
                 let watchers = app.state::<WatcherManager>();
                 let dir = home.join(".swarm").join("events");
-                let _ = watchers.start_events(app.handle().clone(), dir);
+                let sink: std::sync::Arc<dyn WatchSink> = std::sync::Arc::new(TauriWatchSink {
+                    app: app.handle().clone(),
+                });
+                let _ = watchers.start_events(sink, dir);
             }
             // Refresh every installed agent integration hook to point at the
             // *current* swarm binary, synchronously, before the webview can

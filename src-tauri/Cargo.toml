@@ -16,6 +16,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# Tauri-free backend core (terminal/git/github/agents/watcher). PATH dependency,
+# NOT a workspace member — src-tauri keeps its own Cargo.lock so release/versioning
+# tooling stays undisturbed.
+swarm-core = { path = "../crates/swarm-core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
