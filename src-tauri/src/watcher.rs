@@ -22,6 +22,39 @@ use tauri::{AppHandle, Emitter};
 
 const GIT_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// Sink for watcher-originated UI events. Carrying these behind a trait (instead
+/// of `AppHandle::emit` calls inside the watcher threads) lets a remote helper
+/// relay them over the RPC event channel; the local impl ([`TauriWatchSink`])
+/// emits them as Tauri events with the exact same names and payload shapes. This
+/// is the watcher half of the remote-backend seam (mirrors terminal's EventSink).
+pub trait WatchSink: Send + Sync {
+    /// An agent appended to its event file → `pane:notify { paneId, body }`.
+    fn pane_notify(&self, pane_id: &str, body: &str);
+    /// A worktree changed (debounced) → `fs:changed { workspaceId, gitMeta }`.
+    fn fs_changed(&self, workspace_id: &str, git_meta: bool);
+}
+
+/// Local [`WatchSink`] backed by a Tauri `AppHandle`. Preserves the exact event
+/// names and JSON payload shapes the frontend listens for.
+struct TauriWatchSink {
+    app: AppHandle,
+}
+
+impl WatchSink for TauriWatchSink {
+    fn pane_notify(&self, pane_id: &str, body: &str) {
+        let _ = self.app.emit(
+            "pane:notify",
+            serde_json::json!({ "paneId": pane_id, "body": body }),
+        );
+    }
+    fn fs_changed(&self, workspace_id: &str, git_meta: bool) {
+        let _ = self.app.emit(
+            "fs:changed",
+            serde_json::json!({ "workspaceId": workspace_id, "gitMeta": git_meta }),
+        );
+    }
+}
+
 /// True when `p` lies under `<root>/.git/` — used by the worktree watcher to
 /// tell apart user-file changes (status/diff) from repo-state changes (HEAD,
 /// refs, config). A path *inside* the `.git/` directory ⇒ HEAD moved, a branch
@@ -93,6 +126,7 @@ impl WatcherManager {
             .watch(&dir, RecursiveMode::NonRecursive)
             .map_err(|e| AppError::Other(e.to_string()))?;
 
+        let sink: Arc<dyn WatchSink> = Arc::new(TauriWatchSink { app });
         std::thread::spawn(move || {
             // Dedup identical content per pane so one logical notification (which
             // can arrive as several create/modify events) emits once.
@@ -110,10 +144,7 @@ impl WatcherManager {
                     if !bump_dedup(&mut last, &name, &body) {
                         continue;
                     }
-                    let _ = app.emit(
-                        "pane:notify",
-                        serde_json::json!({ "paneId": name, "body": body }),
-                    );
+                    sink.pane_notify(&name, &body);
                 }
             }
         });
@@ -145,6 +176,7 @@ impl WatcherManager {
 
         let emit_id = workspace_id.clone();
         let root: PathBuf = PathBuf::from(&path);
+        let sink: Arc<dyn WatchSink> = Arc::new(TauriWatchSink { app });
         std::thread::spawn(move || loop {
             // Block for the first event, then coalesce the burst: keep draining
             // until the tree has been quiet for the debounce window, then emit once.
@@ -167,10 +199,7 @@ impl WatcherManager {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let _ = app.emit(
-                "fs:changed",
-                serde_json::json!({ "workspaceId": emit_id, "gitMeta": git_meta }),
-            );
+            sink.fs_changed(&emit_id, git_meta);
         });
 
         // Replacing an existing entry drops the old watcher (and ends its thread).
@@ -209,6 +238,43 @@ mod tests {
     fn unwatch_unknown_workspace_is_a_noop() {
         let m = WatcherManager::default();
         m.unwatch_worktree("nope"); // must not panic
+    }
+
+    /// A [`WatchSink`] that records calls, for asserting the seam carries the
+    /// right arguments without a live Tauri `AppHandle`.
+    #[derive(Default)]
+    struct RecordingWatchSink {
+        notifies: Mutex<Vec<(String, String)>>,
+        changes: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl WatchSink for RecordingWatchSink {
+        fn pane_notify(&self, pane_id: &str, body: &str) {
+            self.notifies
+                .lock()
+                .push((pane_id.to_string(), body.to_string()));
+        }
+        fn fs_changed(&self, workspace_id: &str, git_meta: bool) {
+            self.changes
+                .lock()
+                .push((workspace_id.to_string(), git_meta));
+        }
+    }
+
+    #[test]
+    fn watch_sink_carries_pane_notify_and_fs_changed_args() {
+        let sink = RecordingWatchSink::default();
+        sink.pane_notify("pane-3", "build done");
+        sink.fs_changed("ws-1", true);
+        sink.fs_changed("ws-2", false);
+        assert_eq!(
+            *sink.notifies.lock(),
+            vec![("pane-3".to_string(), "build done".to_string())]
+        );
+        assert_eq!(
+            *sink.changes.lock(),
+            vec![("ws-1".to_string(), true), ("ws-2".to_string(), false)]
+        );
     }
 
     #[test]
