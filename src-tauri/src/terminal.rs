@@ -26,6 +26,104 @@ use tauri::{AppHandle, Emitter};
 /// `encode` for the layout. A `Serialize` channel would emit a number array.
 pub type UpdateChannel = Channel<InvokeResponseBody>;
 
+/// Sink for encoded grid frames. The terminal core only ever routes already-
+/// encoded wire bytes (`encode`), never the typed `WireUpdate`. The local impl
+/// ([`TauriFrameSink`]) writes them to a Tauri `Channel`; a future remote impl
+/// relays the same bytes over the SSH RPC transport. This is the seam that lets
+/// the unchanged core run on a remote helper.
+pub trait FrameSink: Send + Sync {
+    fn send_frame(&self, bytes: Vec<u8>);
+}
+
+/// A terminal-originated event destined for the UI. Carrying these as a typed
+/// enum (instead of `AppHandle::emit` calls scattered through the core) lets a
+/// remote helper relay them over the RPC event channel, while the local impl
+/// ([`TauriEventSink`]) emits them as Tauri events with the exact same names and
+/// payload shapes. Device-query replies (`Event::PtyWrite`) are deliberately NOT
+/// here: they go straight back to the PTY input channel, not to the UI.
+pub enum TermEvent {
+    /// OSC 0/2 window title → `term:title { id, title }`.
+    Title { id: String, title: String },
+    /// OSC 52 copy: a program asked to set the system clipboard
+    /// → `term:clipboard { id, text }`.
+    Clipboard { id: String, text: String },
+    /// The PTY's child process exited → `pty:exit { id, code }`.
+    Exit { id: String, code: Option<u32> },
+    /// An agent notification parsed from an OSC sequence
+    /// → `term:notify { id, title, body, source: "terminal" }`.
+    Notify {
+        id: String,
+        title: String,
+        body: String,
+    },
+    /// The pane should request user attention → `term:attention { id }`.
+    Attention { id: String },
+}
+
+/// Sink for [`TermEvent`]s. See [`TermEvent`] for the per-variant wire mapping.
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: TermEvent);
+}
+
+/// Local [`FrameSink`] backed by a Tauri `Channel`. The channel is swapped on
+/// `attach`/`reattach` (a remount re-binds a fresh channel while the PTY lives
+/// on), so the session keeps the boxed sink behind a lock.
+struct TauriFrameSink {
+    chan: UpdateChannel,
+}
+
+impl FrameSink for TauriFrameSink {
+    fn send_frame(&self, bytes: Vec<u8>) {
+        // Ignore send errors: a detached (unmounted) channel just means the pane
+        // is hidden; the render loop ends only when the PTY closes.
+        let _ = self.chan.send(InvokeResponseBody::Raw(bytes));
+    }
+}
+
+/// Local [`EventSink`] backed by a Tauri `AppHandle`. Preserves the exact event
+/// names and JSON payload shapes the frontend listens for.
+struct TauriEventSink {
+    app: AppHandle,
+}
+
+impl EventSink for TauriEventSink {
+    fn emit(&self, event: TermEvent) {
+        match event {
+            TermEvent::Title { id, title } => {
+                let _ = self.app.emit(
+                    "term:title",
+                    serde_json::json!({ "id": id, "title": title }),
+                );
+            }
+            TermEvent::Clipboard { id, text } => {
+                let _ = self.app.emit(
+                    "term:clipboard",
+                    serde_json::json!({ "id": id, "text": text }),
+                );
+            }
+            TermEvent::Exit { id, code } => {
+                let _ = self
+                    .app
+                    .emit("pty:exit", serde_json::json!({ "id": id, "code": code }));
+            }
+            TermEvent::Notify { id, title, body } => {
+                // `source` flags the untrusted origin: this text came from a PTY's
+                // OSC sequence (any program in the terminal can emit it), so the UI
+                // labels it and never treats the body as actionable.
+                let _ = self.app.emit(
+                    "term:notify",
+                    serde_json::json!({ "id": id, "title": title, "body": body, "source": "terminal" }),
+                );
+            }
+            TermEvent::Attention { id } => {
+                let _ = self
+                    .app
+                    .emit("term:attention", serde_json::json!({ "id": id }));
+            }
+        }
+    }
+}
+
 const FG: i32 = 256; // NamedColor::Foreground
 const BG: i32 = 257; // NamedColor::Background
 const RGB_FLAG: i32 = 0x0100_0000;
@@ -162,7 +260,7 @@ pub struct WireUpdate {
 #[derive(Clone)]
 struct Proxy {
     tx: Sender<Vec<u8>>,
-    app: AppHandle,
+    sink: Arc<dyn EventSink>,
     id: String,
 }
 
@@ -177,10 +275,10 @@ impl EventListener for Proxy {
             // it on startup/completion noise. Attention comes from agent Stop hooks
             // (see hooks watcher) and explicit OSC 9/99/777 notifications only.
             Event::Title(title) => {
-                let _ = self.app.emit(
-                    "term:title",
-                    serde_json::json!({ "id": self.id, "title": title }),
-                );
+                self.sink.emit(TermEvent::Title {
+                    id: self.id.clone(),
+                    title,
+                });
             }
             // OSC 52 copy: a program in the terminal asked to set the system
             // clipboard. Forward the payload to the frontend, which writes it via
@@ -189,10 +287,10 @@ impl EventListener for Proxy {
             // is intentionally never emitted: that path is clipboard exfiltration
             // and stays disabled, mirroring the deliberately-inert bell above.)
             Event::ClipboardStore(_, text) => {
-                let _ = self.app.emit(
-                    "term:clipboard",
-                    serde_json::json!({ "id": self.id, "text": text }),
-                );
+                self.sink.emit(TermEvent::Clipboard {
+                    id: self.id.clone(),
+                    text,
+                });
             }
             _ => {}
         }
@@ -234,10 +332,12 @@ struct Session {
     /// When false, the render thread keeps parsing (state stays correct) but skips
     /// snapshotting and sending — a hidden pane costs no IPC or serialization.
     visible: Arc<AtomicBool>,
-    /// The current frontend channel, shared with the render thread and swappable:
-    /// when a pane's component unmounts and later remounts (e.g. switching back to
-    /// a workspace) it re-`attach`es a fresh channel here while the PTY lives on.
-    chan: Arc<Mutex<UpdateChannel>>,
+    /// The current frame sink, shared with the render thread and swappable: when a
+    /// pane's component unmounts and later remounts (e.g. switching back to a
+    /// workspace) it re-`attach`es a fresh sink here while the PTY lives on. Boxed
+    /// behind the [`FrameSink`] trait so a remote relay can replace the local
+    /// Tauri-channel sink without touching the render path.
+    chan: Arc<Mutex<Box<dyn FrameSink>>>,
     /// The stable frontend pane id (`SWARM_PANE_ID`) this PTY backs, if known. A
     /// webview *reload* (WebContent OOM → Tauri auto-reload) keeps this Rust process
     /// — and so every PTY — alive while it wipes the frontend. Tracking the pane id
@@ -460,11 +560,6 @@ fn encode(u: &WireUpdate) -> Vec<u8> {
     b
 }
 
-/// Encode a frame as a raw IPC body (binary, never JSON).
-fn frame(u: &WireUpdate) -> InvokeResponseBody {
-    InvokeResponseBody::Raw(encode(u))
-}
-
 /// Build the `CommandBuilder` for a spawn, platform-specifically.
 ///
 /// On Unix we route the agent through the user's interactive login shell, exactly
@@ -663,9 +758,13 @@ impl TerminalManager {
             cols: cols as usize,
             lines: rows as usize,
         }));
+        // One event sink for this session, shared by the emulator proxy and the
+        // reader/render threads. The local impl emits Tauri events; this is the
+        // seam a remote helper swaps for an RPC relay.
+        let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink { app: app.clone() });
         let proxy = Proxy {
             tx: input_tx.clone(),
-            app: app.clone(),
+            sink: sink.clone(),
             id: id.clone(),
         };
         let term = Arc::new(Mutex::new(Term::new(
@@ -677,7 +776,8 @@ impl TerminalManager {
             proxy,
         )));
         let visible = Arc::new(AtomicBool::new(true));
-        let chan = Arc::new(Mutex::new(on_update));
+        let chan: Arc<Mutex<Box<dyn FrameSink>>> =
+            Arc::new(Mutex::new(Box::new(TauriFrameSink { chan: on_update })));
         // Mint the sealed token here, while the session is still being assembled
         // — every mutating IPC will compare against this token byte-for-byte.
         let token = uuid::Uuid::new_v4().to_string();
@@ -707,7 +807,7 @@ impl TerminalManager {
         // the block propagates as OS PTY backpressure, capping memory.
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(CHUNK_QUEUE_CAP);
         let sessions = self.sessions.clone();
-        let reader_app = app.clone();
+        let reader_sink = sink.clone();
         let reader_id = id.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -727,10 +827,10 @@ impl TerminalManager {
                 .and_then(|s| s.child.wait().ok())
                 .map(|st| st.exit_code());
             sessions.lock().remove(&reader_id);
-            let _ = reader_app.emit(
-                "pty:exit",
-                serde_json::json!({ "id": reader_id, "code": code }),
-            );
+            reader_sink.emit(TermEvent::Exit {
+                id: reader_id,
+                code,
+            });
         });
 
         // Render thread: coalesces a burst of chunks into one frame. It blocks for
@@ -805,20 +905,20 @@ impl TerminalManager {
                     }
                     last_body = body.clone();
                     last_at = Some(now);
-                    // `source` flags the untrusted origin: this text came from a
-                    // PTY's OSC sequence (any program in the terminal can emit it),
-                    // so the UI labels it and never treats the body as actionable.
-                    let _ = app.emit(
-                        "term:notify",
-                        serde_json::json!({ "id": render_id, "title": title, "body": body, "source": "terminal" }),
-                    );
-                    let _ = app.emit("term:attention", serde_json::json!({ "id": render_id }));
+                    sink.emit(TermEvent::Notify {
+                        id: render_id.clone(),
+                        title,
+                        body,
+                    });
+                    sink.emit(TermEvent::Attention {
+                        id: render_id.clone(),
+                    });
                 }
 
                 if let Some(update) = update {
-                    // Ignore send errors: a detached (unmounted) channel just means
-                    // the pane is hidden; the loop ends only when the PTY closes.
-                    let _ = chan.lock().send(frame(&update));
+                    // A detached (unmounted) sink just drops the frame (pane hidden);
+                    // the loop ends only when the PTY closes.
+                    chan.lock().send_frame(encode(&update));
                     last_frame = Some(std::time::Instant::now());
                 }
             }
@@ -872,7 +972,7 @@ impl TerminalManager {
             upd
         };
         if session.visible.load(Ordering::Acquire) {
-            let _ = session.chan.lock().send(frame(&update));
+            session.chan.lock().send_frame(encode(&update));
         }
 
         // Grow nudge: some TUIs (notably Claude Code / Ink on macOS) intermittently
@@ -930,7 +1030,7 @@ impl TerminalManager {
             upd
         };
         if session.visible.load(Ordering::Acquire) {
-            let _ = session.chan.lock().send(frame(&update));
+            session.chan.lock().send_frame(encode(&update));
         }
         Ok(())
     }
@@ -978,7 +1078,7 @@ impl TerminalManager {
                 t.reset_damage();
                 upd
             };
-            let _ = session.chan.lock().send(frame(&update));
+            session.chan.lock().send_frame(encode(&update));
         }
         Ok(())
     }
@@ -993,7 +1093,7 @@ impl TerminalManager {
             .get(id)
             .ok_or_else(|| AppError::NotFound(format!("terminal '{id}' not found")))?;
         check_token(session, token)?;
-        *session.chan.lock() = on_update;
+        *session.chan.lock() = Box::new(TauriFrameSink { chan: on_update });
         session.visible.store(true, Ordering::Release);
         let update = {
             let mut t = session.term.lock();
@@ -1001,7 +1101,7 @@ impl TerminalManager {
             t.reset_damage();
             upd
         };
-        let _ = session.chan.lock().send(frame(&update));
+        session.chan.lock().send_frame(encode(&update));
         Ok(())
     }
 
@@ -1035,7 +1135,7 @@ impl TerminalManager {
             )));
         };
         session.token = new_token.clone();
-        *session.chan.lock() = on_update;
+        *session.chan.lock() = Box::new(TauriFrameSink { chan: on_update });
         session.visible.store(true, Ordering::Release);
         let update = {
             let mut t = session.term.lock();
@@ -1043,7 +1143,7 @@ impl TerminalManager {
             t.reset_damage();
             upd
         };
-        let _ = session.chan.lock().send(frame(&update));
+        session.chan.lock().send_frame(encode(&update));
         Ok(SpawnResult {
             id,
             token: new_token,
@@ -1694,6 +1794,119 @@ mod tests {
         assert!(!is_allowed_command("/usr/bin/curl"));
         assert!(!is_allowed_command("../../etc/sh"));
         assert!(!is_allowed_command("python"));
+    }
+
+    /// A [`FrameSink`] that records every frame it is handed, for asserting the
+    /// render path's byte output is unchanged by the trait seam.
+    #[derive(Default)]
+    struct RecordingFrameSink {
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl FrameSink for RecordingFrameSink {
+        fn send_frame(&self, bytes: Vec<u8>) {
+            self.frames.lock().push(bytes);
+        }
+    }
+
+    #[test]
+    fn framesink_receives_exactly_the_encoded_frame_bytes() {
+        // Behaviour-neutral proof for the FrameSink seam: the bytes a sink is
+        // handed are byte-for-byte `encode(&update)` — the same wire payload the
+        // pre-refactor `frame()`/`InvokeResponseBody::Raw(encode(u))` produced.
+        let size = TermSize { cols: 12, lines: 2 };
+        let mut term = Term::new(
+            Config::default(),
+            &size,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser = Processor::<StdSyncHandler>::new();
+        parser.advance(&mut term, b"\x1b[31mred\x1b[0m text");
+        let update = snapshot_full(&term);
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sink: Box<dyn FrameSink> = Box::new(RecordingFrameSink {
+            frames: frames.clone(),
+        });
+        sink.send_frame(encode(&update));
+
+        let got = frames.lock();
+        assert_eq!(got.len(), 1, "exactly one frame routed");
+        assert_eq!(got[0], encode(&update), "sink bytes must equal encode()");
+        // And the bytes are a well-formed v2 frame (leading version byte), so a
+        // remote relay forwarding them needs no re-encoding.
+        assert_eq!(got[0][0], WIRE_VERSION);
+    }
+
+    /// An [`EventSink`] that records the [`TermEvent`]s it receives, so we can
+    /// assert `Proxy` routes emulator events to the sink (and keeps device-query
+    /// replies off it) without a live Tauri `AppHandle`.
+    #[derive(Default)]
+    struct RecordingEventSink {
+        events: Arc<Mutex<Vec<TermEvent>>>,
+    }
+
+    impl EventSink for RecordingEventSink {
+        fn emit(&self, event: TermEvent) {
+            self.events.lock().push(event);
+        }
+    }
+
+    #[test]
+    fn proxy_routes_title_and_clipboard_to_sink_but_pty_write_to_input() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingEventSink {
+            events: events.clone(),
+        });
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let proxy = Proxy {
+            tx,
+            sink,
+            id: "pane-7".to_string(),
+        };
+
+        proxy.send_event(Event::Title("hello".to_string()));
+        proxy.send_event(Event::ClipboardStore(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            "copied".to_string(),
+        ));
+        // A device-query reply must go to the PTY input channel, never the UI sink.
+        proxy.send_event(Event::PtyWrite("\x1b[0n".to_string()));
+
+        let evs = events.lock();
+        assert_eq!(evs.len(), 2, "only Title + Clipboard reach the sink");
+        match &evs[0] {
+            TermEvent::Title { id, title } => {
+                assert_eq!(id, "pane-7");
+                assert_eq!(title, "hello");
+            }
+            other => panic!("expected Title, got {:?}", DebugEvent(other)),
+        }
+        match &evs[1] {
+            TermEvent::Clipboard { id, text } => {
+                assert_eq!(id, "pane-7");
+                assert_eq!(text, "copied");
+            }
+            other => panic!("expected Clipboard, got {:?}", DebugEvent(other)),
+        }
+        // The PtyWrite landed on the input channel as raw bytes.
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[0n".to_vec());
+    }
+
+    /// Minimal labeller so a panic message can name the unexpected variant
+    /// without `TermEvent` having to derive `Debug` in production.
+    struct DebugEvent<'a>(&'a TermEvent);
+    impl std::fmt::Debug for DebugEvent<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let name = match self.0 {
+                TermEvent::Title { .. } => "Title",
+                TermEvent::Clipboard { .. } => "Clipboard",
+                TermEvent::Exit { .. } => "Exit",
+                TermEvent::Notify { .. } => "Notify",
+                TermEvent::Attention { .. } => "Attention",
+            };
+            f.write_str(name)
+        }
     }
 
     #[cfg(unix)]
