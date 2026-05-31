@@ -392,8 +392,7 @@ mod tests {
         assert_eq!(req, back);
 
         let ok = Response::ok(42, serde_json::json!({ "changes": [] }));
-        let ok_back: Response =
-            serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
+        let ok_back: Response = serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
         assert_eq!(ok, ok_back);
         assert!(ok_back.err.is_none());
 
