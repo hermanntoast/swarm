@@ -11,11 +11,19 @@ name = "swarm-remote"
 path = "src/main.rs"
 
 [dependencies]
-swarm-core = { path = "../swarm-core" }
+# default-features off so this crate controls whether git (libgit2) is pulled in;
+# the `git` feature below (on by default) re-enables it for the full helper.
+swarm-core = { path = "../swarm-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [features]
+# git (libgit2) on by default for the full helper. Build the transport-only
+# helper with `--no-default-features` for a pure-Rust static musl binary that
+# needs no C toolchain (used to verify the transport before the libgit2 cross
+# build is wired in CI).
+default = ["git"]
+git = ["swarm-core/git"]
 # Static musl distribution build: compile libgit2 from source (no system libgit2
 # on a bare server, and musl has no system libgit2 to link). Enabled by the
 # cross/CI musl build only; native gnu dev builds link the system libgit2.

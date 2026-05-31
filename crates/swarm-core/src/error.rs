@@ -8,6 +8,9 @@ use serde::Serialize;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    // git2 (and the whole `git` module) is an optional feature so a transport-
+    // only helper can build as pure-Rust static musl without a C toolchain.
+    #[cfg(feature = "git")]
     #[error("git error: {0}")]
     Git(#[from] git2::Error),
 
@@ -30,6 +33,7 @@ pub enum AppError {
 impl AppError {
     fn kind(&self) -> &'static str {
         match self {
+            #[cfg(feature = "git")]
             AppError::Git(_) => "git",
             AppError::Io(_) => "io",
             AppError::NotFound(_) => "not_found",
@@ -84,6 +88,7 @@ mod tests {
         assert!(v["message"].as_str().unwrap().contains("io error"));
     }
 
+    #[cfg(feature = "git")]
     #[test]
     fn git_errors_convert_to_git_kind() {
         let bad = git2::Oid::from_str("not-a-valid-oid").unwrap_err();
