@@ -178,4 +178,46 @@ export const api = {
   ptyLive: () => invoke<[string, string][]>("pty_live"),
   // Kill any live PTY not in `keep` — the post-hydrate sweep of reload orphans.
   ptyReap: (keep: string[]) => invoke<void>("pty_reap", { keep }),
+
+  // Remote SSH hosts. Registration is Rust-only (the SSH analogue of the
+  // workspace path guard): `registerRemoteHost` raises a native confirmation
+  // dialog and only then trusts the host; `remoteConnect` refuses any host that
+  // isn't registered. Returns `true` when the user confirmed, `false` on cancel.
+  registerRemoteHost: (host: string) => invoke<boolean>("register_remote_host", { host }),
+  listRemoteHosts: () => invoke<string[]>("list_remote_hosts"),
+  removeRemoteHost: (host: string) => invoke<void>("remove_remote_host", { host }),
+  // Concrete `Host` aliases parsed from `~/.ssh/config` (wildcards skipped), to
+  // seed an "add remote host" picker.
+  sshConfigHosts: () => invoke<string[]>("ssh_config_hosts"),
+  // Open (and bootstrap) the SSH connection to a registered host. Refused by
+  // Rust unless the host was registered via `registerRemoteHost`.
+  remoteConnect: (host: string) => invoke<void>("remote_connect", { host }),
+  // Tear down the connection (the remote daemon's PTYs survive).
+  remoteDisconnect: (host: string) => invoke<void>("remote_disconnect", { host }),
+  // Spawn a remote PTY whose grid frames stream into `onUpdate` — the SAME
+  // channel type the local terminal renders from, so the canvas is unchanged.
+  // `opts.env` must carry SWARM_PANE_ID (the Rust side reads it to route
+  // frames), exactly like a local spawn.
+  remotePtySpawn: (
+    host: string,
+    opts: {
+      cwd: string;
+      command: string;
+      args?: string[];
+      env?: [string, string][];
+      cols: number;
+      rows: number;
+    },
+    onUpdate: (u: WireUpdate) => void,
+  ): Promise<PtyHandle> => {
+    const channel = new Channel<ArrayBuffer>();
+    channel.onmessage = (raw) => onUpdate(decodeUpdate(raw));
+    return invoke<PtyHandle>("remote_pty_spawn", { host, opts, onUpdate: channel });
+  },
+  remotePtyWrite: (host: string, handle: PtyHandle, data: string) =>
+    invoke<void>("remote_pty_write", { host, id: handle.id, token: handle.token, data }),
+  remotePtyResize: (host: string, handle: PtyHandle, cols: number, rows: number) =>
+    invoke<void>("remote_pty_resize", { host, id: handle.id, token: handle.token, cols, rows }),
+  remotePtyKill: (host: string, handle: PtyHandle) =>
+    invoke<void>("remote_pty_kill", { host, id: handle.id, token: handle.token }),
 };

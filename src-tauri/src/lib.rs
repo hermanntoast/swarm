@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #[cfg(target_os = "macos")]
 mod macos_notify;
+mod remote_hosts;
 mod remote_manager;
 mod tauri_sinks;
 
@@ -14,10 +15,11 @@ use swarm_core::{
 
 use error::AppResult;
 use guard::WorkspaceRegistry;
+use remote_hosts::RemoteHostRegistry;
 use remote_manager::RemoteManager;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_sinks::{TauriEventSink, TauriFrameSink, TauriWatchSink, UpdateChannel};
 use terminal::{FrameSink, SpawnOpts, SpawnResult, TerminalManager};
 use watcher::{WatchSink, WatcherManager};
@@ -985,8 +987,18 @@ fn pty_alive(state: State<TerminalManager>, id: String) -> bool {
 async fn remote_connect(
     app: AppHandle,
     mgr: State<'_, RemoteManager>,
+    reg: State<'_, RemoteHostRegistry>,
     host: String,
 ) -> AppResult<()> {
+    // Trust gate (mirrors the workspace path guard): a host is inert until the
+    // user confirms it through `register_remote_host`. Without this a subverted
+    // webview could make swarm ssh into — and upload a helper binary to — any
+    // machine it names.
+    if !reg.is_registered(&host) {
+        return Err(error::AppError::Invalid(
+            "remote host not registered".into(),
+        ));
+    }
     let mgr = (*mgr).clone();
     tauri::async_runtime::spawn_blocking(move || mgr.connect(app, &host))
         .await
@@ -1074,6 +1086,103 @@ async fn remote_disconnect(mgr: State<'_, RemoteManager>, host: String) -> AppRe
         .map_err(|e| error::AppError::Other(e.to_string()))?
 }
 
+/// Register a remote SSH host as trusted, gated on a native confirmation dialog.
+/// This is the SSH analogue of `pick_workspace`: the renderer can send any host
+/// string, but it stays inert until the user clicks through the OS dialog here —
+/// only then does `remote_connect` accept it. Returns `true` when the user
+/// confirmed (host registered), `false` when they cancelled. The validation runs
+/// before the dialog so a malformed host never even raises a prompt.
+///
+/// The blocking dialog is wrapped in `spawn_blocking` so it never parks the async
+/// IPC task, exactly like `pick_workspace`'s `blocking_pick_folder`.
+#[tauri::command]
+async fn register_remote_host(
+    app: AppHandle,
+    reg: State<'_, RemoteHostRegistry>,
+    host: String,
+) -> AppResult<bool> {
+    // Validate up front (without registering): a malformed host is an error, not
+    // a silent prompt. The trust decision stays gated on the dialog below.
+    reg.validate(&host)?;
+
+    let app2 = app.clone();
+    let host_for_dialog = host.clone();
+    let confirmed = tauri::async_runtime::spawn_blocking(move || {
+        app2.dialog()
+            .message(format!(
+                "Add remote SSH host \"{host_for_dialog}\"? swarm will connect to it and upload a helper binary."
+            ))
+            .title("Add remote host")
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show()
+    })
+    .await
+    .map_err(|e| error::AppError::Other(e.to_string()))?;
+
+    if confirmed {
+        reg.register(&host)?;
+    }
+    Ok(confirmed)
+}
+
+#[tauri::command]
+fn list_remote_hosts(reg: State<RemoteHostRegistry>) -> AppResult<Vec<String>> {
+    Ok(reg.list())
+}
+
+#[tauri::command]
+fn remove_remote_host(reg: State<RemoteHostRegistry>, host: String) -> AppResult<()> {
+    reg.remove(&host);
+    Ok(())
+}
+
+/// Concrete `Host` aliases from `~/.ssh/config`, for populating an "add remote
+/// host" picker. Pattern entries (`Host *`, `Host web?`) are skipped — they're
+/// templates, not connectable targets. Tolerates a missing file (empty vec).
+#[tauri::command]
+fn ssh_config_hosts() -> AppResult<Vec<String>> {
+    let Some(path) = dirs::home_dir().map(|h| h.join(".ssh").join("config")) else {
+        return Ok(Vec::new());
+    };
+    let contents = std::fs::read_to_string(&path).unwrap_or_default();
+    Ok(parse_ssh_config_hosts(&contents))
+}
+
+/// Pure parser for the `Host` aliases in an `~/.ssh/config` body. A `Host` line
+/// may list several space-separated aliases; we emit each concrete one, skipping
+/// any token containing a `*`/`?` glob (those are match patterns, not hosts).
+/// Comments (`#`) and blank lines are ignored. Order-preserving and
+/// deduplicated. Extracted so the parse is unit-testable without touching the FS.
+fn parse_ssh_config_hosts(contents: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // The keyword is case-insensitive in ssh_config; the value(s) follow
+        // after whitespace (or an `=`, which ssh also accepts as a separator).
+        let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
+        let keyword = parts.next().unwrap_or_default();
+        if !keyword.eq_ignore_ascii_case("Host") {
+            continue;
+        }
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        for alias in rest.split_whitespace() {
+            if alias.contains('*') || alias.contains('?') {
+                continue; // match pattern, not a concrete host
+            }
+            if seen.insert(alias.to_string()) {
+                hosts.push(alias.to_string());
+            }
+        }
+    }
+    hosts
+}
+
 /// `(pane_id, pty_id)` for every PTY that survived a webview reload, so the
 /// reloaded frontend can reattach to its agents instead of re-spawning them.
 #[tauri::command]
@@ -1121,6 +1230,7 @@ pub fn run() {
         .manage(WatcherManager::default())
         .manage(WorkspaceRegistry::default())
         .manage(RemoteManager::default())
+        .manage(RemoteHostRegistry::default())
         .menu(|app| {
             let app_menu = SubmenuBuilder::new(app, "swarm")
                 .about(None)
@@ -1285,6 +1395,11 @@ pub fn run() {
                 let reg = app.state::<WorkspaceRegistry>();
                 let _ = reg.load_trusted(&store);
                 load_workspace_roots_from_session(&reg, &dir);
+                // Trusted remote SSH hosts (the SSH analogue of trusted-roots):
+                // `remote_connect` is gated on this set, refilled by the native
+                // confirmation in `register_remote_host`.
+                app.state::<RemoteHostRegistry>()
+                    .load(&dir.join("remotes.json"));
                 // GC orphaned agent-session records (panes/workspaces closed
                 // in prior runs). Gated on session.json *existing* so a first
                 // launch — where the file is absent — doesn't nuke every
@@ -1378,6 +1493,10 @@ pub fn run() {
             remote_pty_resize,
             remote_pty_kill,
             remote_disconnect,
+            register_remote_host,
+            list_remote_hosts,
+            remove_remote_host,
+            ssh_config_hosts,
             watch_worktree,
             unwatch_worktree,
         ])
@@ -1585,6 +1704,42 @@ mod tests {
         // No scheme, no host, no nothing: must fail parse cleanly.
         let err = validate_external_url("not a url at all").unwrap_err();
         assert!(matches!(err, error::AppError::Invalid(_)));
+    }
+
+    #[test]
+    fn parse_ssh_config_hosts_extracts_concrete_aliases() {
+        // Multiple Host lines, a multi-alias line, wildcard skips, comments and
+        // blanks ignored, case-insensitive keyword, `=`-separated value.
+        let cfg = r#"
+# personal boxes
+Host alpha
+    HostName 10.0.0.1
+    User me
+
+Host beta gamma
+    HostName beta.example.com
+
+host=delta
+
+Host *.internal
+    User svc
+
+Host web?
+    User www
+
+Host *
+    ForwardAgent yes
+"#;
+        let hosts = parse_ssh_config_hosts(cfg);
+        assert_eq!(hosts, vec!["alpha", "beta", "gamma", "delta"]);
+    }
+
+    #[test]
+    fn parse_ssh_config_hosts_dedups_and_handles_empty() {
+        assert!(parse_ssh_config_hosts("").is_empty());
+        // A repeated alias across blocks is emitted once, first-seen order.
+        let cfg = "Host a\nHost b\nHost a\n";
+        assert_eq!(parse_ssh_config_hosts(cfg), vec!["a", "b"]);
     }
 
     #[test]
