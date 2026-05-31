@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #[cfg(target_os = "macos")]
 mod macos_notify;
+mod remote_manager;
 mod tauri_sinks;
 
 // The backend logic lives in the Tauri-free `swarm-core` crate. Re-import its
@@ -13,6 +14,7 @@ use swarm_core::{
 
 use error::AppResult;
 use guard::WorkspaceRegistry;
+use remote_manager::RemoteManager;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -976,6 +978,102 @@ fn pty_alive(state: State<TerminalManager>, id: String) -> bool {
     state.alive(&id)
 }
 
+/// Open (and bootstrap) the SSH connection to `host`. The ssh/scp work blocks,
+/// so it runs on the blocking pool — the connection then lives in the manager
+/// for the fast `remote_pty_*` calls. No-op if already connected.
+#[tauri::command]
+async fn remote_connect(
+    app: AppHandle,
+    mgr: State<'_, RemoteManager>,
+    host: String,
+) -> AppResult<()> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.connect(app, &host))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
+/// Spawn a remote PTY and route its grid frames into `on_update` — the SAME
+/// channel type the local terminal renders from, so the canvas is unchanged.
+/// The pane id is read from `opts.env`'s `SWARM_PANE_ID`, exactly like the local
+/// `terminal::spawn` keys its sessions. Blocks on the RPC, hence the pool.
+#[tauri::command]
+async fn remote_pty_spawn(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    opts: SpawnOpts,
+    on_update: UpdateChannel,
+) -> AppResult<SpawnResult> {
+    if opts.command.trim().is_empty() {
+        return Err(error::AppError::Invalid("empty command".into()));
+    }
+    let pane_id = opts
+        .env
+        .iter()
+        .find(|(k, _)| k == "SWARM_PANE_ID")
+        .map(|(_, v)| v.clone())
+        .ok_or_else(|| error::AppError::Invalid("remote spawn missing SWARM_PANE_ID".into()))?;
+
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.pty_spawn(
+            &host,
+            &pane_id,
+            on_update,
+            &opts.cwd,
+            &opts.command,
+            opts.args,
+            opts.cols,
+            opts.rows,
+        )
+    })
+    .await
+    .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
+#[tauri::command]
+fn remote_pty_write(
+    mgr: State<RemoteManager>,
+    host: String,
+    id: String,
+    token: String,
+    data: String,
+) -> AppResult<()> {
+    mgr.pty_write(&host, &id, &token, &data)
+}
+
+#[tauri::command]
+fn remote_pty_resize(
+    mgr: State<RemoteManager>,
+    host: String,
+    id: String,
+    token: String,
+    cols: u16,
+    rows: u16,
+) -> AppResult<()> {
+    mgr.pty_resize(&host, &id, &token, cols, rows)
+}
+
+#[tauri::command]
+fn remote_pty_kill(
+    mgr: State<RemoteManager>,
+    host: String,
+    id: String,
+    token: String,
+) -> AppResult<()> {
+    mgr.pty_kill(&host, &id, &token)
+}
+
+/// Tear down the connection to `host` (the remote daemon's PTYs survive). The
+/// `close()` runs ssh control ops, so off-thread.
+#[tauri::command]
+async fn remote_disconnect(mgr: State<'_, RemoteManager>, host: String) -> AppResult<()> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.disconnect(&host))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
 /// `(pane_id, pty_id)` for every PTY that survived a webview reload, so the
 /// reloaded frontend can reattach to its agents instead of re-spawning them.
 #[tauri::command]
@@ -1022,6 +1120,7 @@ pub fn run() {
         .manage(TerminalManager::default())
         .manage(WatcherManager::default())
         .manage(WorkspaceRegistry::default())
+        .manage(RemoteManager::default())
         .menu(|app| {
             let app_menu = SubmenuBuilder::new(app, "swarm")
                 .about(None)
@@ -1273,6 +1372,12 @@ pub fn run() {
             pty_alive,
             pty_live,
             pty_reap,
+            remote_connect,
+            remote_pty_spawn,
+            remote_pty_write,
+            remote_pty_resize,
+            remote_pty_kill,
+            remote_disconnect,
             watch_worktree,
             unwatch_worktree,
         ])

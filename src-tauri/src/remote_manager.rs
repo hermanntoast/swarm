@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Tauri State that drives one [`RemoteConnection`] per remote SSH host and
+//! routes the remote PTY's grid frames into the SAME grid `Channel` the local
+//! terminal uses — so the canvas renders a remote terminal unchanged.
+//!
+//! The blocking ssh/scp work lives in `swarm_core::remote`; this layer only
+//! holds the connections, maps `pane_id -> Channel` so a streamed frame finds
+//! its pane, and surfaces the RPC as Tauri commands. The connection's blocking
+//! RPC calls are always issued with the manager mutex released (the Arc is
+//! cloned out first), so a slow remote round-trip never blocks other panes.
+
+use crate::tauri_sinks::UpdateChannel;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use swarm_core::error::{AppError, AppResult};
+use swarm_core::remote::{RemoteConnection, RemoteHost};
+use swarm_core::rpc::Response;
+use swarm_core::terminal::SpawnResult;
+use tauri::ipc::InvokeResponseBody;
+use tauri::{AppHandle, Emitter};
+
+/// One live SSH connection per host plus the `pane_id -> Channel` routes shared
+/// with each connection's frame callback. Cloning is cheap (Arc clones); Tauri
+/// hands `State<RemoteManager>` to every command.
+#[derive(Clone, Default)]
+pub struct RemoteManager {
+    /// host string -> the open connection driving its remote daemon.
+    conns: Arc<parking_lot::Mutex<HashMap<String, Arc<RemoteConnection>>>>,
+    /// pane id -> the renderer channel its remote grid frames stream into. The
+    /// frame callback (registered at `connect`) reads this map, so a `pty_spawn`
+    /// only needs to insert the route before issuing the RPC.
+    routes: Arc<parking_lot::Mutex<HashMap<String, UpdateChannel>>>,
+}
+
+impl RemoteManager {
+    /// Open and bootstrap a connection to `host` (no-op if already connected).
+    /// The connection's `on_pty_frame` looks the pane's channel up in the shared
+    /// `routes` map and forwards the raw grid bytes verbatim; `on_event` emits
+    /// `remote:event` to the frontend. Blocks on ssh/scp.
+    pub fn connect(&self, app: AppHandle, host: &str) -> AppResult<()> {
+        if self.conns.lock().contains_key(host) {
+            return Ok(());
+        }
+
+        let helper = resolve_helper()?;
+        let ssh_dir = ssh_dir()?;
+        let remote_host = RemoteHost(host.to_string());
+
+        let routes = self.routes.clone();
+        let on_pty_frame = move |pane_id: String, bytes: Vec<u8>| {
+            // A missing route just means the pane is gone/hidden — drop the frame,
+            // exactly like the local detached-channel path in `TauriFrameSink`.
+            if let Some(chan) = routes.lock().get(&pane_id) {
+                let _ = chan.send(InvokeResponseBody::Raw(bytes));
+            }
+        };
+        let on_event = move |ev: serde_json::Value| {
+            let _ = app.emit("remote:event", ev);
+        };
+
+        let conn = RemoteConnection::open(&remote_host, &ssh_dir, &helper, on_pty_frame, on_event)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+
+        self.conns.lock().insert(host.to_string(), Arc::new(conn));
+        Ok(())
+    }
+
+    /// Spawn a remote PTY for `pane_id` and route its frames into `chan`. Blocks
+    /// on the RPC round-trip — the Arc is cloned out of the lock first so the
+    /// manager mutex is free while we wait on the network.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pty_spawn(
+        &self,
+        host: &str,
+        pane_id: &str,
+        chan: UpdateChannel,
+        cwd: &str,
+        command: &str,
+        args: Vec<String>,
+        cols: u16,
+        rows: u16,
+    ) -> AppResult<SpawnResult> {
+        let conn = self.conn(host)?;
+        self.routes.lock().insert(pane_id.to_string(), chan);
+        let resp = conn
+            .client()
+            .pty_spawn(pane_id, cwd, command, args, cols, rows)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        parse_spawn(resp)
+    }
+
+    /// Write `data` to a live remote PTY (token checked by the remote daemon).
+    pub fn pty_write(&self, host: &str, id: &str, token: &str, data: &str) -> AppResult<()> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .pty_write(id, token, data)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        check_ok(resp)
+    }
+
+    /// Resize a live remote PTY (token checked by the remote daemon).
+    pub fn pty_resize(
+        &self,
+        host: &str,
+        id: &str,
+        token: &str,
+        cols: u16,
+        rows: u16,
+    ) -> AppResult<()> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .pty_resize(id, token, cols, rows)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        check_ok(resp)
+    }
+
+    /// Kill a live remote PTY (token checked by the remote daemon).
+    pub fn pty_kill(&self, host: &str, id: &str, token: &str) -> AppResult<()> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .pty_kill(id, token)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        check_ok(resp)
+    }
+
+    /// Tear down the connection to `host` (no-op if not connected). The remote
+    /// daemon's PTYs survive — `close` only ends this transport.
+    pub fn disconnect(&self, host: &str) -> AppResult<()> {
+        let conn = self.conns.lock().remove(host);
+        if let Some(conn) = conn {
+            // `close` consumes the connection; unwrap the Arc when we hold the
+            // last reference. A still-shared Arc (an in-flight blocking call)
+            // is dropped instead — `RemoteConnection::Drop` is absent, but the
+            // bridge child closes when the last Arc drops, which is correct.
+            if let Ok(conn) = Arc::try_unwrap(conn) {
+                conn.close();
+            }
+        }
+        Ok(())
+    }
+
+    /// Clone the connection's Arc OUT of the lock so the blocking RPC call that
+    /// follows never holds the manager mutex.
+    fn conn(&self, host: &str) -> AppResult<Arc<RemoteConnection>> {
+        self.conns
+            .lock()
+            .get(host)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("not connected to remote host: {host}")))
+    }
+}
+
+/// The per-host ControlMaster socket dir, `~/.swarm/ssh`.
+fn ssh_dir() -> AppResult<PathBuf> {
+    let dir = dirs::home_dir()
+        .map(|h| h.join(".swarm").join("ssh"))
+        .ok_or_else(|| AppError::Other("no home directory".into()))?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Resolve the local helper binary to upload to the remote.
+///
+/// `SWARM_REMOTE_HELPER` overrides everything (CI/dev). Otherwise we fall back
+/// to the repo's built static-musl artifact relative to this crate's manifest
+/// dir, which works for `tauri dev` from a checkout.
+///
+/// TODO(prod): bundle the musl helper as a Tauri resource and resolve it via
+/// `app.path().resolve(..., BaseDirectory::Resource)` instead of this dev path.
+fn resolve_helper() -> AppResult<PathBuf> {
+    if let Ok(p) = std::env::var("SWARM_REMOTE_HELPER") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(AppError::Invalid(format!(
+            "SWARM_REMOTE_HELPER does not point at a file: {}",
+            p.display()
+        )));
+    }
+
+    // CARGO_MANIFEST_DIR is this crate (`src-tauri`); the workspace root is one
+    // level up, where `crates/swarm-remote` lives.
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("crates")
+        .join("swarm-remote")
+        .join("target")
+        .join("x86_64-unknown-linux-musl")
+        .join("release")
+        .join("swarm-remote");
+    if dev.is_file() {
+        return Ok(dev);
+    }
+
+    Err(AppError::Invalid(format!(
+        "remote helper not found; set SWARM_REMOTE_HELPER or build the musl artifact at {}",
+        dev.display()
+    )))
+}
+
+/// Parse a successful `pty_spawn`/`pty_attach` Response into a [`SpawnResult`].
+/// A daemon `err`, a missing `ok`, or a malformed payload all map to an error.
+fn parse_spawn(resp: Response) -> AppResult<SpawnResult> {
+    if let Some(err) = resp.err {
+        return Err(AppError::Other(err));
+    }
+    let ok = resp
+        .ok
+        .ok_or_else(|| AppError::Other("remote pty_spawn returned no result".into()))?;
+    let id = ok
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::Other("remote pty_spawn result missing id".into()))?
+        .to_string();
+    let token = ok
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::Other("remote pty_spawn result missing token".into()))?
+        .to_string();
+    Ok(SpawnResult { id, token })
+}
+
+/// Surface a daemon-side `err` on an otherwise-fire-and-forget call.
+fn check_ok(resp: Response) -> AppResult<()> {
+    match resp.err {
+        Some(err) => Err(AppError::Other(err)),
+        None => Ok(()),
+    }
+}
