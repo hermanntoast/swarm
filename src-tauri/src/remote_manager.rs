@@ -18,7 +18,8 @@ use swarm_core::remote::{RemoteConnection, RemoteHost, ServerContext};
 use swarm_core::rpc::Response;
 use swarm_core::terminal::SpawnResult;
 use tauri::ipc::InvokeResponseBody;
-use tauri::{AppHandle, Emitter};
+use tauri::path::BaseDirectory;
+use tauri::{AppHandle, Emitter, Manager};
 
 /// An open connection paired with the SERVER-side launch context fetched once at
 /// connect, as held in the `conns` map.
@@ -48,7 +49,7 @@ impl RemoteManager {
             return Ok(ctx.clone());
         }
 
-        let helper = resolve_helper()?;
+        let helper = resolve_helper(&app)?;
         let ssh_dir = ssh_dir()?;
         let remote_host = RemoteHost(host.to_string());
 
@@ -383,13 +384,24 @@ fn ssh_dir() -> AppResult<PathBuf> {
 
 /// Resolve the local helper binary to upload to the remote.
 ///
-/// `SWARM_REMOTE_HELPER` overrides everything (CI/dev). Otherwise we fall back
-/// to the repo's built static-musl artifact relative to this crate's manifest
-/// dir, which works for `tauri dev` from a checkout.
-///
-/// TODO(prod): bundle the musl helper as a Tauri resource and resolve it via
-/// `app.path().resolve(..., BaseDirectory::Resource)` instead of this dev path.
-fn resolve_helper() -> AppResult<PathBuf> {
+/// Preference order:
+/// 1. The bundled Tauri **resource** (`resources/swarm-remote`, packaged into the
+///    app via `bundle.resources` in `tauri.conf.json`) — this is the production
+///    path. The release build copies the static-musl `swarm-remote` artifact to
+///    `src-tauri/resources/swarm-remote` before `tauri build` (see that file's
+///    note); at runtime it resolves under `BaseDirectory::Resource`.
+/// 2. `SWARM_REMOTE_HELPER` env override (CI/dev — point at any built artifact).
+/// 3. The repo's built static-musl artifact relative to this crate's manifest
+///    dir, which works for `tauri dev` from a checkout.
+fn resolve_helper(app: &AppHandle) -> AppResult<PathBuf> {
+    // 1. Bundled resource (production). Absent in `tauri dev` (no bundle), so a
+    // miss falls through to the override / dev path rather than erroring.
+    if let Ok(p) = app.path().resolve("swarm-remote", BaseDirectory::Resource) {
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
     if let Ok(p) = std::env::var("SWARM_REMOTE_HELPER") {
         let p = PathBuf::from(p);
         if p.is_file() {

@@ -34,6 +34,49 @@ These are the security properties we actively maintain and verify:
 - **Hardened supply chain.** All GitHub Actions are pinned to commit SHAs; `cargo-deny` (RUSTSEC advisories + licence/ban/source policy), `pnpm audit`, and CodeQL gate every PR; npm installs are age-quarantined (`minimumReleaseAge`, 7 days) so freshly published versions can't be auto-pulled before vetting, with `trustPolicy: no-downgrade` rejecting updates whose provenance/signature signals weaken; releases carry SLSA build provenance; OpenSSF Scorecard tracks posture.
 - **Zero-panic Rust.** No `unwrap`/`expect`/`panic!` in production code; the OSC notification parser is fuzzed.
 
+## Remote SSH
+
+A remote workspace runs the **same** swarm backend on a server via a headless
+`swarm-remote` daemon, reached over **one** system-`ssh` ControlMaster
+connection; the desktop app is a thin client/router. The trust boundary is the
+**local app ↔ the server's `swarm-remote` daemon, over authenticated SSH** — and
+**SSH authentication *is* the security boundary.** The daemon runs as the SSH
+user with that user's full privileges on the server; known_hosts, keys, agent,
+and ProxyJump all come from the user's own `~/.ssh/config` (system ssh). The
+guarantees we maintain:
+
+- **Host registration is Rust-only.** Like the workspace path guard, an SSH
+  target is inert until the user confirms it through a native confirmation
+  dialog; the registry is persisted to `~/.swarm/remotes.json` (mode 0600) and
+  `remote_connect` is gated on membership. A subverted renderer cannot choose
+  the ssh target or make swarm connect to (and upload a binary to) an arbitrary
+  host.
+- **Hash-verified helper bootstrap.** The app bundles a static-musl
+  `swarm-remote` binary, uploads it over the control socket to
+  `~/.swarm-remote/bin/` (0700), and **SHA-256-verifies that the local and
+  remote copies match before exec.** The helper filename carries the RPC
+  protocol version, so a protocol bump forces a re-upload rather than running a
+  stale binary.
+- **Server-side hardening (defence-in-depth).** The same protections the local
+  backend enforces also run on the daemon: the per-PTY **sealed token**
+  (constant-time check) is enforced server-side, and the strict `ENV_ALLOW` env
+  filter and the `is_allowed_command` spawn allowlist run on the daemon too.
+  Files under `~/.swarm` / `~/.swarm-remote` are 0600/0700 via `fsperm`. A
+  clipboard-image paste on a remote pane is written to the **server's**
+  `~/.swarm/clipboard` (0600).
+- **gh-token bridge — handling and residual risk.** The user's **local** `gh`
+  token is read in Rust (`gh auth token`), forwarded **only** over the
+  already-encrypted SSH RPC channel, and used solely as the server `gh`
+  subprocess's `GH_TOKEN` env. It is **never** written to the remote disk,
+  **never** logged, and **never** exposed to the renderer. Residual risk,
+  stated honestly: the server's `gh` process — and thus a compromised or
+  root-shared server — can observe the token for the duration of the call. This
+  is the user's explicit, per-host opt-in.
+- **Persistent PTYs.** The daemon is a `setsid`-detached unix-socket process
+  that keeps PTYs alive across SSH drops; a reconnect re-attaches. Implication:
+  **remote agent sessions persist on the server** until killed or the server
+  reboots.
+
 ## Updater signing key — rotation runbook
 
 The updater trusts a single minisign key pair. The **public** key lives in

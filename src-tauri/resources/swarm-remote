@@ -1,0 +1,7 @@
+PLACEHOLDER — not a real binary.
+
+The release build overwrites this file with the static-musl `swarm-remote`
+helper before `tauri build` (see resources/README.md). It exists only so the
+Tauri `bundle.resources` path resolves during `cargo build`/`cargo check`.
+At runtime `resolve_helper()` SHA-256-verifies the uploaded helper, so a stray
+placeholder would simply fail bootstrap rather than run.

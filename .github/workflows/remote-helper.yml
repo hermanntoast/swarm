@@ -1,0 +1,97 @@
+name: Remote helper
+
+# Builds and tests the headless `swarm-remote` helper that swarm uploads to a
+# server for a remote-SSH workspace. The packaged desktop bundle ships the
+# static-musl artifact built here (see src-tauri/resources/README.md), so this
+# lane is the gate that the helper still compiles for its distribution target
+# in both feature sets (transport-only and full git-enabled).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remote-helper-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helper:
+    name: swarm-remote (musl helper)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      # Pinned to the action commit AND a concrete toolchain (parity with ci.yml;
+      # the @master branch is mutable). Add the musl target for the static helper.
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: crates/swarm-remote -> target
+
+      # --- swarm-core: the shared backend the helper builds on ---
+      - name: fmt (swarm-core)
+        run: cargo fmt --manifest-path crates/swarm-core/Cargo.toml --check
+      - name: clippy (swarm-core, git)
+        run: cargo clippy --manifest-path crates/swarm-core/Cargo.toml --all-targets -- -D warnings
+      - name: clippy (swarm-core, no-git)
+        run: cargo clippy --manifest-path crates/swarm-core/Cargo.toml --no-default-features --all-targets -- -D warnings
+      - name: test (swarm-core)
+        run: cargo test --manifest-path crates/swarm-core/Cargo.toml
+
+      # --- swarm-remote: the helper itself ---
+      - name: fmt (swarm-remote)
+        run: cargo fmt --manifest-path crates/swarm-remote/Cargo.toml --check
+      - name: clippy (swarm-remote, git)
+        run: cargo clippy --manifest-path crates/swarm-remote/Cargo.toml --all-targets -- -D warnings
+      - name: clippy (swarm-remote, no-git)
+        run: cargo clippy --manifest-path crates/swarm-remote/Cargo.toml --no-default-features --all-targets -- -D warnings
+      - name: test (swarm-remote)
+        run: cargo test --manifest-path crates/swarm-remote/Cargo.toml
+
+      # Transport-only static-musl build: pure Rust, no C toolchain needed. This
+      # is the artifact-shape the desktop bundle ships (the full git build is the
+      # cross job below); keeping it native + cheap makes this the always-green
+      # gate that the helper still links for its distribution target.
+      - name: build musl helper (transport-only)
+        run: |
+          cargo build --manifest-path crates/swarm-remote/Cargo.toml \
+            --no-default-features --target x86_64-unknown-linux-musl --release
+
+  helper-git-musl:
+    name: swarm-remote (musl, git via cross)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: 1.95.0
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: crates/swarm-remote -> target
+
+      # `cross` runs the build in a container with a musl C toolchain, so libgit2
+      # can be vendored + statically linked for a self-contained helper that needs
+      # no system libgit2 on the target server.
+      - name: install cross
+        run: cargo install cross --locked --version 0.2.5
+
+      - name: build musl helper (git, vendored libgit2)
+        run: |
+          cross build --manifest-path crates/swarm-remote/Cargo.toml \
+            --target x86_64-unknown-linux-musl --release --features vendored-libgit2

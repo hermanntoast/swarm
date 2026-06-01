@@ -54,6 +54,11 @@ Running several Claude Code / Codex sessions at once is the new normal. The term
 - **Multi-project workspaces.** Open several repos at once and switch from the rail; each keeps its own terminals, source control, and PRs.
 - **Notifications that tell you *which* agent.** A pane's tab and workspace light up when an agent needs you; when swarm is in the background, a native desktop banner fires (with sound) carrying the agent's actual last message — click it to focus the window and jump straight to the pane. swarm picks up OSC 9 / 99 (kitty) / 777 sequences and the bell, with an in-app history (unread badge, click-to-pane), focus-aware suppression, and dedup.
 
+### Remote (SSH)
+
+- **Work on a remote server, locally.** **Add project → Remote (SSH)**, pick a host from your `~/.ssh/config` or type `user@host`, and confirm the native prompt. swarm runs its full backend on the server through a headless helper over one SSH connection — so the terminal, agents, Source Control, and PRs all work against the remote repo as if it were local, while the desktop app stays a thin client. Your existing `~/.ssh/config` (keys, agent, ProxyJump, known_hosts) drives the connection; swarm stores no SSH secrets of its own. Remote agent sessions keep running on the server even if the connection drops.
+  - Requires a **Linux x86_64** server with `git` installed (and, optionally, `gh` plus the agent CLIs you want to launch there).
+
 ## Install
 
 **Download a ready-to-run build — no toolchain required.** Grab the file for your OS from the [latest release](https://github.com/valewnrt/swarm/releases/latest):

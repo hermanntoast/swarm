@@ -27,6 +27,10 @@ from signed GitHub releases.
    the network from GitHub.
 4. **CI/supply chain → release artifacts.** Third-party Actions and dependencies
    participate in producing the signed binary.
+5. **Local app → remote `swarm-remote` daemon (SSH).** For a remote workspace,
+   all privileged work happens on a server, reached over one authenticated SSH
+   connection. SSH authentication is the boundary; the daemon then runs with the
+   SSH user's full privileges on that server.
 
 ## Threats and mitigations
 
@@ -153,6 +157,56 @@ non-http(s) schemes (file:, javascript:, custom URI handlers) in Rust
 before the OS handler sees them. The renderer no longer holds the
 `opener:allow-open-url` capability — every external open goes through this
 checked path.
+
+## Remote SSH backend (boundary 5)
+
+A remote workspace runs the **same** Rust backend on a server through a headless
+`swarm-remote` daemon; the desktop app is a thin client/router and every
+privileged operation (PTY, git, file watch, `gh`) crosses one authenticated SSH
+ControlMaster connection. The transport, known_hosts, keys, agent, and ProxyJump
+are the user's **system `ssh`** and their `~/.ssh/config` — swarm adds no key
+management of its own.
+
+**What is trusted.** The SSH-authenticated server and the user account the
+daemon runs as. SSH authentication *is* the boundary: the daemon executes with
+that user's full privileges on the server, exactly as the local backend does on
+the desktop. A user who can SSH to the host can already run code there; the
+daemon is not a privilege boundary above the SSH session, and we don't pretend
+it is.
+
+**Choosing the host is Rust-only (mirrors T2).** An SSH target is inert until the
+user confirms it through a native dialog; the registry lives in
+`~/.swarm/remotes.json` (mode 0600) and `remote_connect` is gated on membership.
+So a subverted renderer — boundary 2 — can name a host but cannot make swarm
+connect to it or upload a binary to it.
+
+**Bootstrap integrity.** The app bundles a static-musl `swarm-remote` binary,
+uploads it to `~/.swarm-remote/bin/` (0700), and **SHA-256-verifies the local
+and remote copies match before exec** — a tampered or partially-uploaded helper
+is never run. The helper filename encodes the RPC protocol version, so a version
+bump forces a re-upload instead of reusing a stale binary.
+
+**Defence-in-depth on the daemon.** The local-side hardening is re-applied
+server-side: the per-PTY sealed token (constant-time, T8) is enforced on the
+daemon, and the `ENV_ALLOW` env allowlist and `is_allowed_command` spawn
+allowlist (T9) run there too. `~/.swarm` / `~/.swarm-remote` files are 0600/0700
+via `fsperm`; a remote clipboard-image paste lands in the **server's**
+`~/.swarm/clipboard` (0600).
+
+**gh-token residual exposure.** To let the server's `gh` act as the desktop
+user's GitHub identity, the user's **local** token is read in Rust (`gh auth
+token`), sent **only** over the encrypted SSH RPC channel, and used solely as the
+remote `gh` subprocess's `GH_TOKEN` env — never written to the server's disk,
+logged, or returned to the renderer. **Accepted residual risk:** the server's
+`gh` process (hence a compromised or root-shared server) can observe the token
+while the call runs. This is the user's explicit, per-host opt-in, and the only
+data crossing into the server beyond the SSH session itself.
+
+**Session persistence.** The daemon is a `setsid`-detached unix-socket process
+that survives SSH drops and keeps its PTYs; a reconnect re-attaches. So **remote
+agent sessions persist on the server** until killed or the server reboots —
+deliberate (it's how a flaky link doesn't lose a running agent), but worth
+knowing: closing the laptop does not stop the remote agents.
 
 ## Out of scope / accepted risks
 
