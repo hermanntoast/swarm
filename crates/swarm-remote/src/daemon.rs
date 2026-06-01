@@ -199,7 +199,16 @@ pub fn run_daemon() -> io::Result<()> {
     // like the desktop's local `install_agent_hooks` in setup() — a failure here
     // (e.g. an unparseable user config) must never stop the daemon from serving.
     if let Ok(exe) = std::env::current_exe() {
-        swarm_core::agent_hooks::install_all(&exe.to_string_lossy());
+        let bin = exe.to_string_lossy().into_owned();
+        swarm_core::agent_hooks::install_all(&bin);
+        // Prepare the SERVER's isolated CODEX_HOME ($HOME/.swarm/codex-home) so a
+        // remote codex pane gets the notify-enabled home (its CODEX_HOME env is
+        // already this path via server_context/paneEnv). Best-effort, like the
+        // desktop's local prepare_codex_home — a failure must not stop serving.
+        if let Ok(home) = dirs_home() {
+            let dst = home.join(".swarm").join("codex-home");
+            let _ = swarm_core::codex::prepare_codex_home(&bin, &home, &dst);
+        }
     }
 
     // One TerminalManager shared by every bridge connection — this is what makes
