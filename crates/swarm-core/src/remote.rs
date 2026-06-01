@@ -357,6 +357,17 @@ impl<W: Write + Send + 'static> RpcClient<W> {
         })
     }
 
+    /// Pair this transport into a control/frames group on the daemon. A `frames`
+    /// connection registers its socket under `group`; the `control` connection
+    /// records `group` so its PTYs stream grid frames to the paired frames
+    /// connection. A single-channel client simply never calls this.
+    pub fn set_role(&self, role: &str, group: &str) -> io::Result<Response> {
+        self.call(
+            "set_role",
+            serde_json::json!({ "role": role, "group": group }),
+        )
+    }
+
     /// Spawn a PTY on the remote. `command`/`args` run under the remote login
     /// shell; the server stamps `pane_id` so it can be re-attached later.
     #[allow(clippy::too_many_arguments)]
@@ -853,13 +864,26 @@ fn ssh_capture(sock: &Path, host: &RemoteHost, remote_cmd: &str) -> io::Result<S
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// A live connection to one remote host: the ControlMaster, the bridge child
-/// process, and the [`RpcClient`] driving it.
+/// A live connection to one remote host: the ControlMaster plus TWO bridge
+/// children over it — a CONTROL bridge (Control RPCs + Events) and a FRAMES
+/// bridge (PTY grid frames only) — so a flood of frames travels its own SSH
+/// channel and can't head-of-line-block control/event traffic. The two are
+/// paired on the daemon by a client-generated `group` id (see [`RpcClient::set_role`]).
+///
+/// If the frames bridge can't be established, the connection degrades to a
+/// single channel: the control client carries frames too (exactly the pre-split
+/// behavior), `frames_client`/`_frames_bridge` are `None`, and no `set_role` is
+/// sent. This is the no-regression safety net, not a workaround layer.
 pub struct RemoteConnection {
     host: RemoteHost,
     sock: PathBuf,
+    /// All `call()`s (pty_*/git/server_context/…) go here. Also carries frames
+    /// when the frames bridge failed to open.
     client: RpcClient<std::process::ChildStdin>,
+    /// Receive-mostly client for PTY frames; `None` when degraded to single-channel.
+    _frames_client: Option<RpcClient<std::process::ChildStdin>>,
     _bridge: Child,
+    _frames_bridge: Option<Child>,
 }
 
 impl RemoteConnection {
@@ -924,13 +948,93 @@ impl RemoteConnection {
             }
         }
 
-        // 4. Spawn the bridge and drive it over the RpcClient. Default SHELL to
-        // bash when the non-interactive SSH env doesn't carry one — the remote
-        // PTY's login-shell wrapper resolves $SHELL, and a bare server may not
-        // have the zsh fallback installed.
+        // 4. Spawn TWO bridges over the master and drive each over an RpcClient.
+        // Default SHELL to bash when the non-interactive SSH env doesn't carry
+        // one — the remote PTY's login-shell wrapper resolves $SHELL, and a bare
+        // server may not have the zsh fallback installed.
         let serve_cmd = format!("SHELL=\"${{SHELL:-/bin/bash}}\" {remote_path} serve");
+
+        // The frames group id pairs the two bridges on the daemon.
+        let group = uuid::Uuid::new_v4().to_string();
+
+        // FRAME CALLBACK OWNERSHIP: the real `on_pty_frame` is moved into EXACTLY
+        // ONE client. Try the FRAMES bridge first; if it opens, the frames client
+        // takes the frame callback and the control client's is a no-op. If it
+        // fails, `on_pty_frame` falls through unmoved and the control client takes
+        // it (single-channel degrade — the no-regression path). `on_event` always
+        // goes to the control client. Nothing is shared across threads, so no
+        // `Sync` bound is needed on the caller's closures.
+        let (frames_client, frames_bridge, control_frame_cb): (
+            Option<RpcClient<std::process::ChildStdin>>,
+            Option<Child>,
+            Option<FP>,
+        ) = match Self::spawn_bridge(&sock, host, &serve_cmd) {
+            Ok((fb, fsd, fso)) => match RpcClient::start(fso, fsd, on_pty_frame, |_| {}) {
+                // Frames bridge up: it owns the frame callback; control gets None.
+                Ok(fc) => (Some(fc), Some(fb), None),
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "frames bridge handshake failed: {e}"
+                    )))
+                }
+            },
+            Err(e) => {
+                // No separate frames channel: the control client carries frames
+                // too. Identical to the pre-split single-channel behavior, so
+                // nothing regresses. `on_pty_frame` was not moved on this branch
+                // (spawn_bridge failed before any frames client was built), so it
+                // is still live and we hand it to the control client below.
+                eprintln!("swarm-remote: frames bridge unavailable, using single channel: {e}");
+                (None, None, Some(on_pty_frame))
+            }
+        };
+
+        let (bridge, control_stdin, control_stdout) = Self::spawn_bridge(&sock, host, &serve_cmd)?;
+
+        let client = RpcClient::start(
+            control_stdout,
+            control_stdin,
+            move |pane, bytes| {
+                // Real callback only when degraded to single-channel; otherwise a
+                // no-op (frames arrive on the frames client).
+                if let Some(cb) = &control_frame_cb {
+                    cb(pane, bytes);
+                }
+            },
+            on_event,
+        )?;
+
+        // Pair the channels on the daemon BEFORE returning, so the first
+        // pty_spawn already finds the frames channel registered. Skipped entirely
+        // when single-channel.
+        if let Some(fc) = &frames_client {
+            if let Some(err) = client.set_role("control", &group)?.err {
+                return Err(io::Error::other(format!("set_role(control) failed: {err}")));
+            }
+            if let Some(err) = fc.set_role("frames", &group)?.err {
+                return Err(io::Error::other(format!("set_role(frames) failed: {err}")));
+            }
+        }
+
+        Ok(RemoteConnection {
+            host: host.clone(),
+            sock,
+            client,
+            _frames_client: frames_client,
+            _bridge: bridge,
+            _frames_bridge: frames_bridge,
+        })
+    }
+
+    /// Spawn one `ssh -- swarm-remote serve` bridge over the master and return
+    /// the child plus its piped stdin/stdout halves (the RpcClient transport).
+    fn spawn_bridge(
+        sock: &Path,
+        host: &RemoteHost,
+        serve_cmd: &str,
+    ) -> io::Result<(Child, std::process::ChildStdin, std::process::ChildStdout)> {
         let mut bridge = Command::new("ssh")
-            .args(channel_args(&sock, host, &serve_cmd))
+            .args(channel_args(sock, host, serve_cmd))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -943,14 +1047,7 @@ impl RemoteConnection {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("no bridge stdout"))?;
-        let client = RpcClient::start(stdout, stdin, on_pty_frame, on_event)?;
-
-        Ok(RemoteConnection {
-            host: host.clone(),
-            sock,
-            client,
-            _bridge: bridge,
-        })
+        Ok((bridge, stdin, stdout))
     }
 
     /// The RpcClient for issuing `pty_*` calls.
@@ -967,10 +1064,15 @@ impl RemoteConnection {
         self.client().server_context()
     }
 
-    /// Tear down: kill the bridge and close the ControlMaster. PTYs in the remote
-    /// daemon survive (that is the point) — this only ends *this* connection.
+    /// Tear down: kill BOTH bridges and close the ControlMaster. PTYs in the
+    /// remote daemon survive (that is the point) — this only ends *this*
+    /// connection. The daemon drops the frames bridge's registry entry when its
+    /// socket EOFs, so no stale frames socket lingers.
     pub fn close(mut self) {
         let _ = self._bridge.kill();
+        if let Some(fb) = &mut self._frames_bridge {
+            let _ = fb.kill();
+        }
         let _ = run_status("ssh", &master_ctl_args(&self.sock, &self.host, "exit"));
     }
 }
@@ -1336,6 +1438,66 @@ mod tests {
         let evs = events.lock().unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0]["type"], "title");
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_set_role_round_trips() {
+        // The mock server asserts the client sends the exact set_role method +
+        // params for BOTH roles, and replies ok null for each — the same pairing
+        // handshake RemoteConnection::open performs before its first pty_spawn.
+        let (client_io, server_io) = UnixStream::pair().expect("socketpair");
+        let server = std::thread::spawn(move || {
+            let mut srv = server_io;
+            write_control(
+                &mut srv,
+                &serde_json::to_vec(&Hello::current("mock")).unwrap(),
+            );
+            let mut dec = FrameDecoder::new();
+            let (_, payload) = read_frame(&mut srv, &mut dec).expect("client hello");
+            let peer: Hello = serde_json::from_slice(&payload).unwrap();
+            peer.check_compatible().expect("compatible");
+
+            // First set_role: control.
+            let (kind, payload) = read_frame(&mut srv, &mut dec).expect("control set_role");
+            assert_eq!(kind, FrameKind::Control);
+            let req: Request = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(req.method, "set_role");
+            assert_eq!(req.params["role"], "control");
+            assert_eq!(req.params["group"], "grp-7");
+            write_control(
+                &mut srv,
+                &serde_json::to_vec(&Response::ok(req.id, serde_json::Value::Null)).unwrap(),
+            );
+
+            // Second set_role: frames.
+            let (_, payload) = read_frame(&mut srv, &mut dec).expect("frames set_role");
+            let req: Request = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(req.method, "set_role");
+            assert_eq!(req.params["role"], "frames");
+            assert_eq!(req.params["group"], "grp-7");
+            write_control(
+                &mut srv,
+                &serde_json::to_vec(&Response::ok(req.id, serde_json::Value::Null)).unwrap(),
+            );
+        });
+
+        let reader = client_io.try_clone().expect("clone read half");
+        let client = RpcClient::start(reader, client_io, |_, _| {}, |_| {}).expect("handshake");
+
+        // A null `ok` round-trips to `ok: None` (serde maps JSON `null` →
+        // `Option::None`), exactly like every other void daemon reply — so the
+        // success signal is the absence of an `err`, which is what the open flow
+        // checks.
+        let r = client
+            .set_role("control", "grp-7")
+            .expect("control set_role");
+        assert!(r.err.is_none(), "control set_role ok: {r:?}");
+
+        let r = client.set_role("frames", "grp-7").expect("frames set_role");
+        assert!(r.err.is_none(), "frames set_role ok: {r:?}");
 
         drop(client);
         server.join().unwrap();

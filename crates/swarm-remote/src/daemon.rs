@@ -15,6 +15,7 @@
 //! methods, with `PtyFrame`/`Event` frames pushed from the daemon to the
 //! currently-attached bridge.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -167,6 +168,49 @@ impl WatchSink for SocketWatchSink {
     }
 }
 
+/// Maps a client-generated `group` id to the FRAMES connection's socket. A
+/// control connection paired with the same group routes a PTY's grid frames to
+/// THIS socket instead of its own, so a flood of frames travels its own SSH
+/// channel and can't head-of-line-block control/event traffic. An unpaired group
+/// (single-channel client that never sent `set_role`) is simply absent here, and
+/// the lookup falls back to the control connection's own socket — exactly today's
+/// behavior, so nothing regresses.
+type FramesRegistry = Arc<Mutex<HashMap<String, Arc<Mutex<UnixStream>>>>>;
+
+/// The role a connection took via `set_role`, plus the `group` that pairs a
+/// control connection with its frames connection.
+enum ConnRole {
+    /// Carries Control + Event traffic; routes its PTYs' frames to the frames
+    /// connection registered under `group` (falling back to itself if absent).
+    Control { group: String },
+    /// Receive-mostly: it only carries this group's PTY grid frames.
+    Frames { group: String },
+}
+
+/// Pick the socket a control connection's PTY frames should stream to: the
+/// frames connection registered under this connection's group, or — when no
+/// frames channel is paired (a single-channel client that never called
+/// `set_role`) — the control connection's own socket. The latter is exactly the
+/// pre-split behavior, so a single-channel client keeps working unchanged.
+fn frames_out(
+    frames: &FramesRegistry,
+    role: &Arc<Mutex<Option<ConnRole>>>,
+    control_out: &Arc<Mutex<UnixStream>>,
+) -> Arc<Mutex<UnixStream>> {
+    let guard = role.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ConnRole::Control { group }) = &*guard {
+        if let Some(sock) = frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(group)
+            .cloned()
+        {
+            return sock;
+        }
+    }
+    control_out.clone()
+}
+
 // ---------------------------------------------------------------------------
 // Daemon
 // ---------------------------------------------------------------------------
@@ -220,14 +264,19 @@ pub fn run_daemon() -> io::Result<()> {
     // `watch_worktree`, which replaces the entry (and its now-dead sink).
     let watcher = WatcherManager::default();
     let ids = Arc::new(AtomicU64::new(1));
+    // Shared across every connection: a control connection looks up its paired
+    // frames connection here (by group id) so PTY frames travel a separate SSH
+    // channel from control/event traffic.
+    let frames: FramesRegistry = Arc::new(Mutex::new(HashMap::new()));
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let manager = manager.clone();
         let watcher = watcher.clone();
         let ids = ids.clone();
+        let frames = frames.clone();
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, manager, watcher, ids);
+            let _ = handle_connection(stream, manager, watcher, ids, frames);
         });
     }
     Ok(())
@@ -246,13 +295,36 @@ fn handle_connection(
     manager: TerminalManager,
     watcher: WatcherManager,
     ids: Arc<AtomicU64>,
+    frames: FramesRegistry,
 ) -> io::Result<()> {
     let read_half = stream.try_clone()?;
     let out = Arc::new(Mutex::new(stream));
     // (pty_id, token) for every PTY this connection owns a sink for.
     let owned: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    // This connection's role+group, set by a `set_role` request:
+    //  - a CONTROL connection records its group so `pty_spawn`/`pty_attach` can
+    //    route frames to the paired frames socket.
+    //  - a FRAMES connection records its group so teardown can remove its (now
+    //    dead) socket from `frames` and a stale write is never attempted.
+    // `None` until `set_role` arrives — a single-channel client never sets it, so
+    // its frames stay on this control connection (today's behavior).
+    let role: Arc<Mutex<Option<ConnRole>>> = Arc::new(Mutex::new(None));
 
-    let result = session_loop(read_half, &out, &manager, &watcher, &ids, &owned);
+    let result = session_loop(
+        read_half, &out, &manager, &watcher, &ids, &owned, &frames, &role,
+    );
+
+    // If this was the frames half, drop its registry entry so a control
+    // connection paired to the same group falls back to its own socket rather
+    // than writing into a dead frames socket.
+    if let Some(ConnRole::Frames { group }) = &*role.lock().unwrap_or_else(|e| e.into_inner()) {
+        let mut reg = frames.lock().unwrap_or_else(|e| e.into_inner());
+        // Only remove if it's still OUR socket (a re-paired frames conn for the
+        // same group must not be evicted by our teardown).
+        if reg.get(group).is_some_and(|s| Arc::ptr_eq(s, &out)) {
+            reg.remove(group);
+        }
+    }
 
     // Bridge gone (clean EOF or error). The PTYs MUST stay live in the shared
     // manager — that is the whole point — but two things have to happen or the
@@ -273,6 +345,7 @@ fn handle_connection(
 
 /// The handshake + request loop for one connection. Returns when the peer closes
 /// the stream (`Ok`) or on a protocol error.
+#[allow(clippy::too_many_arguments)]
 fn session_loop(
     mut reader: UnixStream,
     out: &Arc<Mutex<UnixStream>>,
@@ -280,6 +353,8 @@ fn session_loop(
     watcher: &WatcherManager,
     ids: &Arc<AtomicU64>,
     owned: &Arc<Mutex<Vec<(String, String)>>>,
+    frames: &FramesRegistry,
+    role: &Arc<Mutex<Option<ConnRole>>>,
 ) -> io::Result<()> {
     write_control(out, &serde_json::to_vec(&Hello::current(HELPER_VERSION))?)?;
 
@@ -296,7 +371,7 @@ fn session_loop(
                         handshaken = true;
                     } else {
                         let req: Request = serde_json::from_slice(&payload).map_err(io_err)?;
-                        let resp = dispatch(&req, manager, watcher, ids, out, owned);
+                        let resp = dispatch(&req, manager, watcher, ids, out, owned, frames, role);
                         write_control(out, &serde_json::to_vec(&resp)?)?;
                     }
                 }
@@ -321,6 +396,7 @@ fn write_control(out: &Arc<Mutex<UnixStream>>, payload: &[u8]) -> io::Result<()>
 
 /// Map one request to a response, performing the PTY side effect. Frame/event
 /// streaming is wired through `out` so it reaches whichever bridge is attached.
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     req: &Request,
     manager: &TerminalManager,
@@ -328,8 +404,40 @@ fn dispatch(
     ids: &Arc<AtomicU64>,
     out: &Arc<Mutex<UnixStream>>,
     owned: &Arc<Mutex<Vec<(String, String)>>>,
+    frames: &FramesRegistry,
+    role: &Arc<Mutex<Option<ConnRole>>>,
 ) -> Response {
     match req.method.as_str() {
+        // Pair this connection into a control/frames group. A frames connection
+        // registers its socket so the control connection's PTYs stream grid
+        // frames here; a control connection records its group so it can look the
+        // frames socket up at spawn/attach time. A single-channel client never
+        // sends this — its PTYs then fall back to streaming on the control
+        // connection (today's behavior).
+        "set_role" => {
+            let role_str = str_field(&req.params, "role", "");
+            let group = str_field(&req.params, "group", "");
+            if group.is_empty() {
+                return Response::err(req.id, "set_role requires a non-empty group");
+            }
+            match role_str.as_str() {
+                "frames" => {
+                    frames
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(group.clone(), out.clone());
+                    *role.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(ConnRole::Frames { group });
+                    Response::ok(req.id, serde_json::Value::Null)
+                }
+                "control" => {
+                    *role.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(ConnRole::Control { group });
+                    Response::ok(req.id, serde_json::Value::Null)
+                }
+                other => Response::err(req.id, format!("unknown role: {other}")),
+            }
+        }
         "pty_spawn" => {
             let p = &req.params;
             let pane_id = p
@@ -383,8 +491,10 @@ fn dispatch(
                 rows: u16_field(p, "rows", 24),
             };
             let id = format!("pty-{}", ids.fetch_add(1, Ordering::Relaxed));
+            // Frames go to the paired frames socket (or this control socket when
+            // single-channel); events always stay on the control socket.
             let frame_sink = Box::new(SocketFrameSink {
-                out: out.clone(),
+                out: frames_out(frames, role, out),
                 pane_id: pane_id.clone(),
             });
             let event_sink = Arc::new(SocketEventSink { out: out.clone() });
@@ -410,7 +520,7 @@ fn dispatch(
         "pty_attach" => {
             let pane_id = str_field(&req.params, "paneId", "");
             let frame_sink = Box::new(SocketFrameSink {
-                out: out.clone(),
+                out: frames_out(frames, role, out),
                 pane_id: pane_id.clone(),
             });
             // Swap in THIS connection's event sink too, so the reconnected bridge
@@ -990,6 +1100,47 @@ mod tests {
         assert!(!is_allowed_command("curl"));
         assert!(!is_allowed_command("/usr/bin/curl"));
         assert!(!is_allowed_command(""));
+    }
+
+    #[test]
+    fn frames_out_routes_to_paired_socket_or_falls_back_to_control() {
+        // A `UnixStream::pair` gives a real socket to register; we only compare
+        // Arc identity, never actually write, so the peer end is irrelevant.
+        let (control_stream, _peer_a) = UnixStream::pair().expect("pair");
+        let (frames_stream, _peer_b) = UnixStream::pair().expect("pair");
+        let control_out = Arc::new(Mutex::new(control_stream));
+        let frames_sock = Arc::new(Mutex::new(frames_stream));
+
+        let frames: FramesRegistry = Arc::new(Mutex::new(HashMap::new()));
+        frames
+            .lock()
+            .unwrap()
+            .insert("g1".to_string(), frames_sock.clone());
+
+        // No role set (single-channel client) -> control socket.
+        let role: Arc<Mutex<Option<ConnRole>>> = Arc::new(Mutex::new(None));
+        let chosen = frames_out(&frames, &role, &control_out);
+        assert!(Arc::ptr_eq(&chosen, &control_out), "unpaired -> control");
+
+        // Control role, group present in registry -> the frames socket.
+        *role.lock().unwrap() = Some(ConnRole::Control {
+            group: "g1".to_string(),
+        });
+        let chosen = frames_out(&frames, &role, &control_out);
+        assert!(
+            Arc::ptr_eq(&chosen, &frames_sock),
+            "paired -> frames socket"
+        );
+
+        // Control role, group absent from registry -> fall back to control.
+        *role.lock().unwrap() = Some(ConnRole::Control {
+            group: "missing".to_string(),
+        });
+        let chosen = frames_out(&frames, &role, &control_out);
+        assert!(
+            Arc::ptr_eq(&chosen, &control_out),
+            "control group with no frames conn -> control"
+        );
     }
 
     #[test]
