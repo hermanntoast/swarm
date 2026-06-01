@@ -2028,6 +2028,121 @@ describe("persist + hydrate", () => {
     expect(s().workspaces[0].repo.missing).toBe(true);
     expect(s().workspaces[0].repo.path).toBe("/old");
   });
+
+  // A persisted REMOTE workspace lives on the server, so restore must reconnect
+  // the (already-registered) host and ask the daemon for repo info — NOT the local
+  // `repoInfoForRestore`, which can never resolve a server path and would always
+  // mark it missing. The host stays registered, so no native confirm is re-raised.
+  it("restores a remote workspace by reconnecting + routing repo lookup to the daemon", async () => {
+    m.remoteConnect.mockResolvedValueOnce({
+      swarmBin: "/root/.swarm-remote/bin/swarm-remote-1",
+      eventsDir: "/root/.swarm/events",
+      codexHome: "/root/.swarm/codex-home",
+    });
+    m.remoteGit.mockImplementation((_host: string, method: string) => {
+      if (method === "repo_info") {
+        return Promise.resolve({
+          isRepo: true,
+          headBranch: "master",
+          name: "testrepo",
+          path: "/srv/app",
+          originUrl: null,
+          location: { kind: "remote", host: "build-box", path: "/srv/app" },
+        });
+      }
+      if (method === "status_and_stats") {
+        return Promise.resolve({
+          changes: [],
+          stats: { filesChanged: 0, insertions: 0, deletions: 0 },
+        });
+      }
+      return Promise.reject(new Error(`unexpected method ${method}`));
+    });
+    m.loadSession.mockResolvedValue(
+      JSON.stringify({
+        v: 2,
+        activeWorkspaceId: "ws-r",
+        workspaces: [
+          {
+            id: "ws-r",
+            repoPath: "/srv/app",
+            location: { kind: "remote", host: "build-box", path: "/srv/app" },
+            panel: "scm",
+            activeTab: "tab-1",
+            tabs: [
+              { id: "tab-1", layout: { type: "leaf", paneId: "pane-1" }, activeLeaf: "pane-1" },
+            ],
+            panes: [
+              {
+                paneId: "pane-1",
+                tabId: "tab-1",
+                agentId: "shell",
+                command: "bash",
+                args: [],
+                cwd: "/srv/app",
+                title: "Shell",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await s().hydrate();
+    const ws = s().workspaces[0];
+    expect(ws.repo.isRepo).toBe(true);
+    expect(ws.repo.headBranch).toBe("master");
+    expect(ws.repo.missing).toBeFalsy();
+    // Location stays remote (not the wire default of local), path basename kept.
+    expect(ws.repo.location).toEqual({ kind: "remote", host: "build-box", path: "/srv/app" });
+    // Reconnected the (already-registered) host without re-raising the confirm.
+    expect(m.remoteConnect).toHaveBeenCalledWith("build-box");
+    expect(m.registerRemoteHost).not.toHaveBeenCalled();
+    // The context is stashed so remote panes launch against the daemon.
+    expect(s().remoteContexts["build-box"]).toEqual({
+      swarmBin: "/root/.swarm-remote/bin/swarm-remote-1",
+      eventsDir: "/root/.swarm/events",
+      codexHome: "/root/.swarm/codex-home",
+    });
+    // Repo lookup routed to the daemon, NOT the local restore path.
+    expect(m.remoteGit).toHaveBeenCalledWith("build-box", "repo_info", { path: "/srv/app" });
+    expect(m.repoInfoForRestore).not.toHaveBeenCalled();
+    // A git-backed remote repo starts the remote watch + remote-routed resume lookup.
+    expect(m.remoteWatchWorktree).toHaveBeenCalledWith("build-box", "ws-r", "/srv/app");
+    expect(m.remoteAgentSessionResume).toHaveBeenCalledWith("build-box", "pane-1");
+  });
+
+  // An unreachable host on restore must NOT silently drop the workspace — it comes
+  // back as a visible offline (`missing: true`) stub so the user can see + retry it.
+  it("keeps a remote workspace as an offline stub when reconnect fails", async () => {
+    m.remoteConnect.mockRejectedValueOnce(new Error("ssh: connection refused"));
+    m.loadSession.mockResolvedValue(
+      JSON.stringify({
+        v: 2,
+        activeWorkspaceId: "ws-r",
+        workspaces: [
+          {
+            id: "ws-r",
+            repoPath: "/srv/app",
+            location: { kind: "remote", host: "build-box", path: "/srv/app" },
+            panel: "scm",
+            activeTab: null,
+            tabs: [],
+            panes: [],
+          },
+        ],
+      }),
+    );
+    await s().hydrate();
+    expect(s().workspaces).toHaveLength(1);
+    const ws = s().workspaces[0];
+    expect(ws.repo.missing).toBe(true);
+    expect(ws.repo.location).toEqual({ kind: "remote", host: "build-box", path: "/srv/app" });
+    expect(ws.repo.name).toBe("app");
+    // Offline → no daemon repo lookup, no watch, and never the local restore path.
+    expect(m.remoteGit).not.toHaveBeenCalled();
+    expect(m.remoteWatchWorktree).not.toHaveBeenCalled();
+    expect(m.repoInfoForRestore).not.toHaveBeenCalled();
+  });
 });
 
 describe("self-update", () => {

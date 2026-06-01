@@ -648,25 +648,65 @@ export const useStore = create<State>((set, get) => {
           const panes: Pane[] = [];
           for (const sw of snap.workspaces) {
             let repo: RepoInfo;
-            try {
-              // Trusted roots are now loaded Rust-side from `trusted-roots.json`
-              // before this command runs (see `setup` + `WorkspaceRegistry::load_trusted`).
-              // `repoInfoForRestore` returns null when the path no longer resolves
-              // (renamed / moved / deleted) — we keep the workspace as a missing
-              // stub so the sidebar can show Locate / Forget instead of silently
-              // vanishing.
-              const fetched = await api.repoInfoForRestore(sw.repoPath);
-              repo = fetched ?? {
-                path: sw.repoPath,
-                name: sw.name ?? sw.repoPath.split("/").pop() ?? sw.repoPath,
-                headBranch: null,
-                location: sw.location ?? { kind: "local" },
-                isRepo: false,
-                originUrl: null,
-                missing: true,
-              };
-            } catch {
-              continue; // outside-root or other unrecoverable — drop this workspace
+            const location = sw.location ?? { kind: "local" };
+            if (location.kind === "remote") {
+              // A REMOTE workspace lives on the server, so the local
+              // `repoInfoForRestore` can never resolve it — restore must reconnect
+              // and ask the daemon. The host is already registered (it was confirmed
+              // when the workspace was first added and persisted to remotes.json), so
+              // we connect directly: re-raising the native confirm on every launch
+              // would be hostile. Stash the returned context into `remoteContexts`
+              // (mirroring `addRemoteWorkspace`) so this workspace's panes derive
+              // their launch bin/env from the daemon's SERVER paths.
+              const { host, path } = location;
+              const base = path.split("/").filter(Boolean).pop();
+              const name = sw.name ?? (base && base !== "~" ? base : host);
+              try {
+                const ctx = await api.remoteConnect(host);
+                set((st) => ({ remoteContexts: { ...st.remoteContexts, [host]: ctx } }));
+                const fetched = await makeGitApi(location)
+                  .repoInfo(path)
+                  .catch(() => null);
+                // Keep our remote `location` + path-basename name (the wire shape
+                // defaults `location` to local — see withLocation).
+                repo = fetched
+                  ? { ...fetched, path, name, location }
+                  : { path, name, headBranch: null, location, isRepo: false, originUrl: null };
+              } catch {
+                // Host unreachable (or connect failed): keep the workspace as a
+                // visible "offline" stub instead of silently dropping it, so the
+                // user can see it's there and retry.
+                repo = {
+                  path,
+                  name,
+                  headBranch: null,
+                  location,
+                  isRepo: false,
+                  originUrl: null,
+                  missing: true,
+                };
+              }
+            } else {
+              try {
+                // Trusted roots are now loaded Rust-side from `trusted-roots.json`
+                // before this command runs (see `setup` + `WorkspaceRegistry::load_trusted`).
+                // `repoInfoForRestore` returns null when the path no longer resolves
+                // (renamed / moved / deleted) — we keep the workspace as a missing
+                // stub so the sidebar can show Locate / Forget instead of silently
+                // vanishing.
+                const fetched = await api.repoInfoForRestore(sw.repoPath);
+                repo = fetched ?? {
+                  path: sw.repoPath,
+                  name: sw.name ?? sw.repoPath.split("/").pop() ?? sw.repoPath,
+                  headBranch: null,
+                  location,
+                  isRepo: false,
+                  originUrl: null,
+                  missing: true,
+                };
+              } catch {
+                continue; // outside-root or other unrecoverable — drop this workspace
+              }
             }
             workspaces.push({
               id: sw.id,

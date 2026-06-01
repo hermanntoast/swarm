@@ -34,8 +34,46 @@ jobs:
             });
             return data.id;
 
+  # Builds the static-musl swarm-remote helper (git + vendored libgit2) once on
+  # ubuntu-latest; every platform build then downloads the same artifact and
+  # copies it into src-tauri/resources/ before tauri build. The SAME Linux
+  # x86_64 musl binary ships on all desktop platforms — the desktop app uploads
+  # it to a remote Linux server regardless of where the desktop runs.
+  build-helper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: 1.95.0
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: crates/swarm-remote -> target
+
+      # cross runs the build inside a musl container so libgit2 can be vendored
+      # and statically linked — no system libgit2 required on the target server.
+      - name: install cross
+        run: cargo install cross --locked --version 0.2.5
+
+      - name: build musl helper (git, vendored libgit2)
+        run: |
+          cross build --manifest-path crates/swarm-remote/Cargo.toml \
+            --target x86_64-unknown-linux-musl --release --features vendored-libgit2
+
+      - name: upload helper artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: swarm-remote-helper
+          path: crates/swarm-remote/target/x86_64-unknown-linux-musl/release/swarm-remote
+          retention-days: 1
+
   build:
-    needs: create-release
+    needs: [create-release, build-helper]
     # The signing key lives in this protected environment (required reviewers),
     # so it is exposed only to a human-approved run — not to every matrix build
     # by default. Keeps the two-phase create/upload pattern (see CLAUDE.md).
@@ -83,6 +121,23 @@ jobs:
           workspaces: src-tauri
 
       - run: pnpm install --frozen-lockfile
+
+      - name: download swarm-remote helper
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: swarm-remote-helper
+          path: src-tauri/resources/swarm-remote-download
+
+      - name: install helper into resources
+        shell: bash
+        run: |
+          cp src-tauri/resources/swarm-remote-download/swarm-remote \
+             src-tauri/resources/swarm-remote
+          # chmod is a no-op on Windows but the file must be executable when
+          # bundled on macOS/Linux so the app can exec it after upload.
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            chmod +x src-tauri/resources/swarm-remote
+          fi
 
       - id: tauri
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
