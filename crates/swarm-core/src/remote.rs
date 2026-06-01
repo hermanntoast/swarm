@@ -972,6 +972,11 @@ impl RemoteConnection {
             Ok((fb, fsd, fso)) => match RpcClient::start(fso, fsd, on_pty_frame, |_| {}) {
                 // Frames bridge up: it owns the frame callback; control gets None.
                 Ok(fc) => (Some(fc), Some(fb), None),
+                // The channel exists but its handshake failed — a real protocol/
+                // version mismatch, not the mere absence of a second channel. Fail
+                // the whole connection rather than silently degrade (unlike the
+                // spawn-failure arm below), so the mismatch surfaces instead of
+                // masquerading as a working single-channel session.
                 Err(e) => {
                     return Err(io::Error::other(format!(
                         "frames bridge handshake failed: {e}"

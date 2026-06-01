@@ -471,8 +471,10 @@ export const useStore = create<State>((set, get) => {
   // LOCAL workspace these are the desktop's own resolved values (byte-identical
   // to before this existed). For a REMOTE workspace they are the SERVER paths
   // the host reported at connect (`remoteContexts[host]`) — so the agent's
-  // hooks/`--settings` and env point at the daemon, not the desktop. Not-yet-
-  // known remote context yields all-null (degraded; restore should reconnect).
+  // hooks/`--settings` and env point at the daemon, not the desktop. Both
+  // `addRemoteWorkspace` and hydrate populate `remoteContexts[host]` (via
+  // `remoteConnect`) before any pane is built, so this is non-null in practice;
+  // all-null is only the brief window before a connection is established.
   const launchCtx = (
     ws: Workspace,
   ): { swarmBin: string | null; eventsDir: string | null; codexHome: string | null } => {
@@ -736,11 +738,11 @@ export const useStore = create<State>((set, get) => {
             if (repo.missing) continue;
             // The bin/event/codex paths every pane in this workspace launches
             // against. Local = the desktop's own values (byte-identical to
-            // before remote support). Remote = the host's reported SERVER paths;
-            // if the host isn't connected yet at restore these are all-null
-            // (degraded — a documented follow-up: remote restore should
-            // reconnect first), so a remote pane comes back without injected
-            // hooks rather than pointing at a wrong local path.
+            // before remote support). Remote = the host's reported SERVER paths
+            // — the remote branch above reconnected and stored them in
+            // `remoteContexts[host]` before reaching here, so a restored remote
+            // pane launches against the daemon (an offline host fell through to
+            // the `missing` stub and was skipped above).
             const ctx = launchCtx({ repo } as Workspace);
             for (const sp of sw.panes) {
               // A live PTY for this pane means we're recovering from a webview
