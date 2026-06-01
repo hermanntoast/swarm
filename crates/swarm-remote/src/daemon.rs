@@ -368,8 +368,123 @@ fn dispatch(
             }
         }
         "server_context" => server_context(req.id),
-        other => Response::err(req.id, format!("unknown method: {other}")),
+        _ => {
+            // Git methods run on the server only when this helper was built WITH
+            // the `git` feature (the full libgit2 binary). The transport-only
+            // musl build has no git module, so these fall through to the
+            // `unknown method` error below — that is correct.
+            #[cfg(feature = "git")]
+            {
+                if let Some(r) = git_dispatch(req.method.as_str(), &req.params, req.id) {
+                    return r;
+                }
+            }
+            Response::err(req.id, format!("unknown method: {}", req.method))
+        }
     }
+}
+
+/// Route a git RPC to the matching `swarm_core::git` fn, serializing the Ok value
+/// into the response. Returns `None` for a non-git method so `dispatch` can fall
+/// through to its `unknown method` error. Only present in the git-feature build.
+#[cfg(feature = "git")]
+fn git_dispatch(method: &str, p: &serde_json::Value, req_id: u64) -> Option<Response> {
+    use swarm_core::git;
+
+    /// `Ok(T: Serialize)` → `Response::ok(json)`, `Err(AppError)` → `Response::err`.
+    fn reply<T: serde::Serialize>(req_id: u64, r: swarm_core::error::AppResult<T>) -> Response {
+        match r {
+            Ok(v) => match serde_json::to_value(v) {
+                Ok(value) => Response::ok(req_id, value),
+                Err(e) => Response::err(req_id, e.to_string()),
+            },
+            Err(e) => Response::err(req_id, e.to_string()),
+        }
+    }
+
+    let resp = match method {
+        "repo_info" => reply(req_id, git::repo_info(&str_field(p, "path", ""))),
+        "status_and_stats" => reply(
+            req_id,
+            git::status_and_stats(&str_field(p, "worktreePath", "")),
+        ),
+        "file_diff_hunks" => reply(
+            req_id,
+            git::file_diff_hunks(
+                &str_field(p, "worktreePath", ""),
+                &str_field(p, "file", ""),
+                bool_field(p, "staged"),
+            ),
+        ),
+        "git_log" => reply(
+            req_id,
+            git::git_log(&str_field(p, "repoPath", ""), usize_field(p, "limit", 0)),
+        ),
+        "commit_detail" => reply(
+            req_id,
+            git::commit_detail(&str_field(p, "repoPath", ""), &str_field(p, "oid", "")),
+        ),
+        "commit_diff" => reply(
+            req_id,
+            git::commit_diff(&str_field(p, "repoPath", ""), &str_field(p, "oid", "")),
+        ),
+        "stage_paths" => reply(
+            req_id,
+            git::stage_paths(
+                &str_field(p, "worktreePath", ""),
+                str_array_field(p, "paths"),
+            ),
+        ),
+        "unstage_paths" => reply(
+            req_id,
+            git::unstage_paths(
+                &str_field(p, "worktreePath", ""),
+                str_array_field(p, "paths"),
+            ),
+        ),
+        "stage_all" => reply(req_id, git::stage_all(&str_field(p, "worktreePath", ""))),
+        "unstage_all" => reply(req_id, git::unstage_all(&str_field(p, "worktreePath", ""))),
+        "commit" => reply(
+            req_id,
+            git::commit(
+                &str_field(p, "worktreePath", ""),
+                &str_field(p, "message", ""),
+            ),
+        ),
+        "discard_paths" => reply(
+            req_id,
+            git::discard_paths(
+                &str_field(p, "worktreePath", ""),
+                str_array_field(p, "paths"),
+            ),
+        ),
+        "checkout_ref" => reply(
+            req_id,
+            git::checkout_ref(&str_field(p, "repoPath", ""), &str_field(p, "name", "")),
+        ),
+        "create_branch" => reply(
+            req_id,
+            git::create_branch(
+                &str_field(p, "repoPath", ""),
+                &str_field(p, "name", ""),
+                &str_field(p, "start", ""),
+            ),
+        ),
+        "reset_to" => reply(
+            req_id,
+            git::reset_to(
+                &str_field(p, "repoPath", ""),
+                &str_field(p, "oid", ""),
+                &str_field(p, "mode", ""),
+            ),
+        ),
+        "revert_commit" => reply(
+            req_id,
+            git::revert_commit(&str_field(p, "repoPath", ""), &str_field(p, "oid", "")),
+        ),
+        _ => return None,
+    };
+    Some(resp)
 }
 
 /// Report the SERVER-side paths a remote agent launch needs: this daemon's own
@@ -410,6 +525,35 @@ fn u16_field(v: &serde_json::Value, key: &str, default: u16) -> u16 {
         .and_then(|x| x.as_u64())
         .map(|n| n.min(u16::MAX as u64) as u16)
         .unwrap_or(default)
+}
+
+/// Field helpers used only by the git dispatch (gated to keep the transport-only
+/// `--no-default-features` build free of dead-code warnings).
+#[cfg(feature = "git")]
+fn usize_field(v: &serde_json::Value, key: &str, default: usize) -> usize {
+    v.get(key)
+        .and_then(|x| x.as_u64())
+        .map(|n| n.min(usize::MAX as u64) as usize)
+        .unwrap_or(default)
+}
+
+#[cfg(feature = "git")]
+fn bool_field(v: &serde_json::Value, key: &str) -> bool {
+    v.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
+}
+
+/// Extract a JSON string array (`["a","b"]`) into a `Vec<String>`; non-string
+/// entries and a missing/non-array value yield an empty vec.
+#[cfg(feature = "git")]
+fn str_array_field(v: &serde_json::Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

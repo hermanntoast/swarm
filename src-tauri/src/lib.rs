@@ -1098,6 +1098,26 @@ fn remote_context(
     mgr.context(&host)
 }
 
+/// Dispatch any git method to a connected remote host through a single command.
+/// `method` is a `swarm_core::git` operation name (e.g. `status_and_stats`,
+/// `commit`) and `params` carries its arguments (the daemon reads `worktreePath`/
+/// `repoPath`/`paths`/… by name). Returns the method's serialized result. One
+/// generic router keeps the 16 git ops behind a single command — the frontend
+/// picks the method. Run on the blocking pool so the network round-trip never
+/// parks the async IPC task.
+#[tauri::command]
+async fn remote_git(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    method: String,
+    params: serde_json::Value,
+) -> AppResult<serde_json::Value> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.git(&host, &method, params))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
 /// Register a remote SSH host as trusted, gated on a native confirmation dialog.
 /// This is the SSH analogue of `pick_workspace`: the renderer can send any host
 /// string, but it stays inert until the user clicks through the OS dialog here —
@@ -1506,6 +1526,7 @@ pub fn run() {
             remote_pty_kill,
             remote_disconnect,
             remote_context,
+            remote_git,
             register_remote_host,
             list_remote_hosts,
             remove_remote_host,

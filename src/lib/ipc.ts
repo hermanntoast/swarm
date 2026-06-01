@@ -226,4 +226,11 @@ export const api = {
     invoke<void>("remote_pty_resize", { host, id: handle.id, token: handle.token, cols, rows }),
   remotePtyKill: (host: string, handle: PtyHandle) =>
     invoke<void>("remote_pty_kill", { host, id: handle.id, token: handle.token }),
+  // Dispatch any git method to a connected remote host through one command. The
+  // remote daemon runs the operation via libgit2 on the server; `method` is a
+  // `swarm_core::git` op name (e.g. "status_and_stats", "commit") and `params`
+  // carries its args (worktreePath/repoPath/paths/oid/…). Returns the method's
+  // serialized result — the caller casts to the matching git shape.
+  remoteGit: (host: string, method: string, params: Record<string, unknown>): Promise<unknown> =>
+    invoke<unknown>("remote_git", { host, method, params }),
 };

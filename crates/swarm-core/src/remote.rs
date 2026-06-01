@@ -432,6 +432,134 @@ impl<W: Write + Send + 'static> RpcClient<W> {
             .ok_or_else(|| io_other("server_context returned no result"))?;
         serde_json::from_value(ok).map_err(io_other)
     }
+
+    // -----------------------------------------------------------------------
+    // Git wrappers. Thin: each builds the params JSON with the same field names
+    // the daemon's `git_dispatch` reads, and returns the raw `Response` (the
+    // caller maps `ok`/`err`). NOT feature-gated — the client always has them;
+    // only the server side is `#[cfg(feature = "git")]`. When a transport-only
+    // helper is on the far end, these surface the daemon's `unknown method`.
+    // -----------------------------------------------------------------------
+
+    /// `repo_info(path)` — branch/name/origin for the repo at `path`.
+    pub fn repo_info(&self, path: &str) -> io::Result<Response> {
+        self.call("repo_info", serde_json::json!({ "path": path }))
+    }
+
+    /// `status_and_stats(worktree_path)` — per-file changes + aggregate stats.
+    pub fn status_and_stats(&self, path: &str) -> io::Result<Response> {
+        self.call(
+            "status_and_stats",
+            serde_json::json!({ "worktreePath": path }),
+        )
+    }
+
+    /// `file_diff_hunks(worktree_path, file, staged)` — structured diff hunks.
+    pub fn file_diff_hunks(&self, path: &str, file: &str, staged: bool) -> io::Result<Response> {
+        self.call(
+            "file_diff_hunks",
+            serde_json::json!({ "worktreePath": path, "file": file, "staged": staged }),
+        )
+    }
+
+    /// `git_log(repo_path, limit)` — topologically-ordered commit history.
+    pub fn git_log(&self, path: &str, limit: usize) -> io::Result<Response> {
+        self.call(
+            "git_log",
+            serde_json::json!({ "repoPath": path, "limit": limit }),
+        )
+    }
+
+    /// `commit_detail(repo_path, oid)` — message/author/files of one commit.
+    pub fn commit_detail(&self, path: &str, oid: &str) -> io::Result<Response> {
+        self.call(
+            "commit_detail",
+            serde_json::json!({ "repoPath": path, "oid": oid }),
+        )
+    }
+
+    /// `commit_diff(repo_path, oid)` — full unified patch for one commit.
+    pub fn commit_diff(&self, path: &str, oid: &str) -> io::Result<Response> {
+        self.call(
+            "commit_diff",
+            serde_json::json!({ "repoPath": path, "oid": oid }),
+        )
+    }
+
+    /// `stage_paths(worktree_path, paths)`.
+    pub fn stage(&self, path: &str, paths: Vec<String>) -> io::Result<Response> {
+        self.call(
+            "stage_paths",
+            serde_json::json!({ "worktreePath": path, "paths": paths }),
+        )
+    }
+
+    /// `unstage_paths(worktree_path, paths)`.
+    pub fn unstage(&self, path: &str, paths: Vec<String>) -> io::Result<Response> {
+        self.call(
+            "unstage_paths",
+            serde_json::json!({ "worktreePath": path, "paths": paths }),
+        )
+    }
+
+    /// `stage_all(worktree_path)`.
+    pub fn stage_all(&self, path: &str) -> io::Result<Response> {
+        self.call("stage_all", serde_json::json!({ "worktreePath": path }))
+    }
+
+    /// `unstage_all(worktree_path)`.
+    pub fn unstage_all(&self, path: &str) -> io::Result<Response> {
+        self.call("unstage_all", serde_json::json!({ "worktreePath": path }))
+    }
+
+    /// `commit(worktree_path, message)` — commit the staged index. Ok wraps the
+    /// new commit's short oid (a JSON string).
+    pub fn commit(&self, path: &str, message: &str) -> io::Result<Response> {
+        self.call(
+            "commit",
+            serde_json::json!({ "worktreePath": path, "message": message }),
+        )
+    }
+
+    /// `discard_paths(worktree_path, paths)`.
+    pub fn discard(&self, path: &str, paths: Vec<String>) -> io::Result<Response> {
+        self.call(
+            "discard_paths",
+            serde_json::json!({ "worktreePath": path, "paths": paths }),
+        )
+    }
+
+    /// `checkout_ref(repo_path, name)`.
+    pub fn checkout_ref(&self, path: &str, name: &str) -> io::Result<Response> {
+        self.call(
+            "checkout_ref",
+            serde_json::json!({ "repoPath": path, "name": name }),
+        )
+    }
+
+    /// `create_branch(repo_path, name, start)`.
+    pub fn create_branch(&self, path: &str, name: &str, start: &str) -> io::Result<Response> {
+        self.call(
+            "create_branch",
+            serde_json::json!({ "repoPath": path, "name": name, "start": start }),
+        )
+    }
+
+    /// `reset_to(repo_path, oid, mode)` — mode is "soft" | "mixed" | "hard".
+    pub fn reset_to(&self, path: &str, oid: &str, mode: &str) -> io::Result<Response> {
+        self.call(
+            "reset_to",
+            serde_json::json!({ "repoPath": path, "oid": oid, "mode": mode }),
+        )
+    }
+
+    /// `revert_commit(repo_path, oid)` — Ok wraps the new commit's short oid.
+    pub fn revert_commit(&self, path: &str, oid: &str) -> io::Result<Response> {
+        self.call(
+            "revert_commit",
+            serde_json::json!({ "repoPath": path, "oid": oid }),
+        )
+    }
 }
 
 impl<W: Write + Send + 'static> Drop for RpcClient<W> {
@@ -1023,6 +1151,61 @@ mod tests {
         let evs = events.lock().unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0]["type"], "title");
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_round_trips_a_git_method() {
+        // A mock server answers exactly ONE git method (status_and_stats),
+        // proving the client wrapper builds the right method/params and decodes
+        // the daemon's reply. No real git, no swarm-remote binary.
+        let (client_io, server_io) = UnixStream::pair().expect("socketpair");
+        let server = std::thread::spawn(move || {
+            let mut srv = server_io;
+            write_control(
+                &mut srv,
+                &serde_json::to_vec(&Hello::current("mock")).unwrap(),
+            );
+            let mut dec = FrameDecoder::new();
+            let (kind, payload) = read_frame(&mut srv, &mut dec).expect("client hello");
+            assert_eq!(kind, FrameKind::Control);
+            let peer: Hello = serde_json::from_slice(&payload).unwrap();
+            peer.check_compatible().expect("compatible");
+
+            let (kind, payload) = read_frame(&mut srv, &mut dec).expect("request");
+            assert_eq!(kind, FrameKind::Control);
+            let req: Request = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(req.method, "status_and_stats");
+            // The wrapper must use the daemon's field name.
+            assert_eq!(req.params["worktreePath"], "/repo");
+
+            let resp = Response::ok(
+                req.id,
+                serde_json::json!({
+                    "changes": [{
+                        "path": "a.txt",
+                        "oldPath": null,
+                        "status": "modified",
+                        "staged": false,
+                        "unstaged": true,
+                    }],
+                    "stats": { "filesChanged": 1, "insertions": 2, "deletions": 0 },
+                }),
+            );
+            write_control(&mut srv, &serde_json::to_vec(&resp).unwrap());
+        });
+
+        let reader = client_io.try_clone().expect("clone read half");
+        let writer = client_io;
+        let client = RpcClient::start(reader, writer, |_, _| {}, |_| {}).expect("handshake");
+
+        let resp = client.status_and_stats("/repo").expect("git call");
+        assert!(resp.err.is_none(), "git call should succeed: {resp:?}");
+        let ok = resp.ok.expect("ok payload");
+        assert_eq!(ok["changes"][0]["path"], "a.txt");
+        assert_eq!(ok["stats"]["insertions"], 2);
 
         drop(client);
         server.join().unwrap();

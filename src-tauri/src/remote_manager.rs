@@ -151,6 +151,30 @@ impl RemoteManager {
         check_ok(resp)
     }
 
+    /// Generic git router: forward `method` + `params` to the remote daemon's
+    /// git dispatch and return its `ok` value (mapping a daemon-side `err` or a
+    /// missing result to an `AppError`). One router keeps the 16 git operations
+    /// behind a single command instead of ballooning into 16 — the frontend
+    /// dispatches any git method through `remote_git`. The Arc is cloned out of
+    /// the lock first, so the blocking RPC never holds the manager mutex.
+    pub fn git(
+        &self,
+        host: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> AppResult<serde_json::Value> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .call(method, params)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        if let Some(err) = resp.err {
+            return Err(AppError::Other(err));
+        }
+        resp.ok
+            .ok_or_else(|| AppError::Other(format!("remote git {method} returned no result")))
+    }
+
     /// Tear down the connection to `host` (no-op if not connected). The remote
     /// daemon's PTYs survive — `close` only ends this transport.
     pub fn disconnect(&self, host: &str) -> AppResult<()> {
