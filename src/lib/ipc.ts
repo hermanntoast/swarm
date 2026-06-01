@@ -270,4 +270,13 @@ export const api = {
     invoke<void>("remote_watch_worktree", { host, workspaceId, path }),
   remoteUnwatchWorktree: (host: string, workspaceId: string) =>
     invoke<void>("remote_unwatch_worktree", { host, workspaceId }),
+  // Resume a captured agent session from a connected remote host's SERVER-side
+  // ~/.swarm/agent-sessions (the server's `swarm-remote --notify-helper
+  // session-start` hook captured it). Returns null when nothing was captured —
+  // hydrate then falls back to a fresh spawn, exactly like the local
+  // `agentSessionResume`. Mirrors that shape so the hydrate logic is identical.
+  remoteAgentSessionResume: (host: string, paneId: string) =>
+    invoke<ResumeCommand | null>("remote_agent_session_resume", { host, paneId }),
+  remoteAgentSessionForget: (host: string, paneId: string) =>
+    invoke<void>("remote_agent_session_forget", { host, paneId }).catch(() => {}),
 };

@@ -506,6 +506,27 @@ impl<W: Write + Send + 'static> RpcClient<W> {
         self.call("start_events", serde_json::json!({}))
     }
 
+    /// Look up a SERVER-side captured agent session for `pane_id` and get its
+    /// native resume command (or a null `ok` when nothing was captured). The
+    /// daemon reads the server's own `~/.swarm/agent-sessions/<paneId>.json`, so
+    /// a remote Claude/Codex's session — captured by the server's `swarm-remote
+    /// --notify-helper session-start` hook — comes back across an app restart.
+    pub fn agent_session_resume(&self, pane_id: &str) -> io::Result<Response> {
+        self.call(
+            "agent_session_resume",
+            serde_json::json!({ "paneId": pane_id }),
+        )
+    }
+
+    /// Delete the SERVER-side captured session record for `pane_id` (the remote
+    /// analogue of the local `agent_session_forget`).
+    pub fn agent_session_forget(&self, pane_id: &str) -> io::Result<Response> {
+        self.call(
+            "agent_session_forget",
+            serde_json::json!({ "paneId": pane_id }),
+        )
+    }
+
     /// Fetch the remote's SERVER-side launch paths (helper binary, events dir,
     /// codex home). An `err` response or a malformed payload maps to an
     /// `io::Error`.

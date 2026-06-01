@@ -55,6 +55,8 @@ vi.mock("../lib/ipc", () => ({
     remoteGithub: vi.fn(),
     remoteWatchWorktree: vi.fn(() => Promise.resolve()),
     remoteUnwatchWorktree: vi.fn(() => Promise.resolve()),
+    remoteAgentSessionResume: vi.fn().mockResolvedValue(null),
+    remoteAgentSessionForget: vi.fn(() => Promise.resolve()),
   },
 }));
 
@@ -181,6 +183,7 @@ beforeEach(() => {
   m.ptyReap.mockResolvedValue(undefined);
   // Default: no captured agent session (tests that exercise restore override this).
   m.agentSessionResume.mockResolvedValue(null);
+  m.remoteAgentSessionResume.mockResolvedValue(null);
   // Default: a remote host isn't a git repo (or repo_info fails) → addRemoteWorkspace
   // falls back to the minimal non-repo RepoInfo. Tests that exercise the
   // repo-bearing remote path override this with a repo_info result.
@@ -1734,6 +1737,71 @@ describe("persist + hydrate", () => {
     ]);
     expect(pane.sessionId).toBe("sess-x");
     expect(pane.env).toContainEqual(["SWARM_PANE_ID", "pane-1"]);
+  });
+
+  it("routes a remote pane's resume lookup to the remote daemon, not the local one", async () => {
+    // A pane in a REMOTE workspace: its agent ran on the server, so its session
+    // was captured into the server's ~/.swarm/agent-sessions — the resume lookup
+    // must go to `remoteAgentSessionResume(host, paneId)`, NOT the local
+    // `agentSessionResume`. The rebuilt pane has the captured command/flags, same
+    // shape as the local restore path.
+    m.repoInfoForRestore.mockResolvedValue({
+      ...repo("/srv/app"),
+      location: { kind: "remote", host: "build-box", path: "/srv/app" },
+    });
+    // hydrate's post-restore refreshStatus routes to the remote daemon for a
+    // remote workspace; resolve it so the test leaves no unhandled rejection.
+    m.remoteGit.mockResolvedValue({
+      changes: [],
+      stats: { filesChanged: 0, insertions: 0, deletions: 0 },
+    });
+    m.remoteAgentSessionResume.mockResolvedValue({
+      agent: "claude",
+      command: "claude",
+      args: ["--resume", "sess-r", "--dangerously-skip-permissions"],
+      cwd: "/srv/app",
+      sessionId: "sess-r",
+    });
+    m.loadSession.mockResolvedValue(
+      JSON.stringify({
+        v: 1,
+        activeWorkspaceId: "ws-r",
+        workspaces: [
+          {
+            id: "ws-r",
+            repoPath: "/srv/app",
+            location: { kind: "remote", host: "build-box", path: "/srv/app" },
+            panel: "scm",
+            activeTab: "tab-1",
+            tabs: [
+              { id: "tab-1", layout: { type: "leaf", paneId: "pane-r" }, activeLeaf: "pane-r" },
+            ],
+            panes: [
+              {
+                paneId: "pane-r",
+                tabId: "tab-1",
+                agentId: "shell",
+                command: "bash",
+                args: [],
+                cwd: "/srv/app",
+                title: "Shell",
+                sessionId: undefined,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await s().hydrate();
+    // The remote resume lookup ran with the workspace's host + the pane id; the
+    // local one was never consulted for this pane.
+    expect(m.remoteAgentSessionResume).toHaveBeenCalledWith("build-box", "pane-r");
+    expect(m.agentSessionResume).not.toHaveBeenCalled();
+    const pane = s().panes[0];
+    expect(pane.agentId).toBe("claude");
+    expect(pane.command).toBe("claude");
+    expect(pane.sessionId).toBe("sess-r");
+    expect(pane.args).toContain("--dangerously-skip-permissions");
   });
 
   it("restores an empty workspace shell, and closing it removes it for good", async () => {

@@ -1232,6 +1232,36 @@ async fn remote_unwatch_worktree(
         .map_err(|e| error::AppError::Other(e.to_string()))?
 }
 
+/// Resume a captured agent session for `host`/`paneId` from the SERVER's
+/// `~/.swarm/agent-sessions`. Returns the resume command as JSON, or null when
+/// nothing was captured — the renderer falls back to a fresh spawn, mirroring the
+/// local `agent_session_resume`. Blocks on the network, hence the blocking pool.
+#[tauri::command]
+async fn remote_agent_session_resume(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    pane_id: String,
+) -> AppResult<serde_json::Value> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.agent_session_resume(&host, &pane_id))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
+/// Forget the SERVER-side captured session for `host`/`paneId` (remote analogue
+/// of `agent_session_forget`).
+#[tauri::command]
+async fn remote_agent_session_forget(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    pane_id: String,
+) -> AppResult<()> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.agent_session_forget(&host, &pane_id))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
 /// Register a remote SSH host as trusted, gated on a native confirmation dialog.
 /// This is the SSH analogue of `pick_workspace`: the renderer can send any host
 /// string, but it stays inert until the user clicks through the OS dialog here —
@@ -1647,6 +1677,8 @@ pub fn run() {
             remote_git,
             remote_github,
             remote_watch_worktree,
+            remote_agent_session_resume,
+            remote_agent_session_forget,
             remote_unwatch_worktree,
             register_remote_host,
             list_remote_hosts,

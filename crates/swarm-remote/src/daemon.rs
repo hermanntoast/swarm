@@ -190,6 +190,18 @@ pub fn run_daemon() -> io::Result<()> {
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
 
+    // Install the agent session-capture hooks into the SERVER user's real agent
+    // configs (~/.claude/settings.json, …), pointing them at this daemon's own
+    // binary. A remote agent's `SessionStart` hook then runs `swarm-remote
+    // --notify-helper session-start <agent>`, recording the session into the
+    // SERVER's ~/.swarm/agent-sessions so `agent_session_resume` can rebuild the
+    // resume command across an app restart. Best-effort + idempotent, exactly
+    // like the desktop's local `install_agent_hooks` in setup() — a failure here
+    // (e.g. an unparseable user config) must never stop the daemon from serving.
+    if let Ok(exe) = std::env::current_exe() {
+        swarm_core::agent_hooks::install_all(&exe.to_string_lossy());
+    }
+
     // One TerminalManager shared by every bridge connection — this is what makes
     // PTYs outlive any single connection.
     let manager = TerminalManager::default();
@@ -500,6 +512,26 @@ fn dispatch(
             }
         }
         "server_context" => server_context(req.id),
+        // Agent session restore is NOT git-gated — `swarm_core::agent_session` is
+        // always compiled in, so both the full and transport-only builds serve it.
+        "agent_session_resume" => {
+            let pane_id = str_field(&req.params, "paneId", "");
+            // A null `ok` means "no captured session" — the desktop falls back to
+            // a fresh spawn, mirroring the local `agent_session_resume` returning
+            // `Option::None`.
+            match swarm_core::agent_session::resume_command(&pane_id) {
+                Some(cmd) => match serde_json::to_value(cmd) {
+                    Ok(v) => Response::ok(req.id, v),
+                    Err(e) => Response::err(req.id, e.to_string()),
+                },
+                None => Response::ok(req.id, serde_json::Value::Null),
+            }
+        }
+        "agent_session_forget" => {
+            let pane_id = str_field(&req.params, "paneId", "");
+            swarm_core::agent_session::forget(&pane_id);
+            Response::ok(req.id, serde_json::Value::Null)
+        }
         // GitHub PR ops shell out to `gh` (no libgit2), so they are NOT gated on
         // the `git` feature — the transport-only musl build serves them too. The
         // optional `ghToken` is the desktop's LOCAL gh auth, bridged over the

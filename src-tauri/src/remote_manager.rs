@@ -232,6 +232,36 @@ impl RemoteManager {
             .map_err(|e| AppError::Other(e.to_string()))
     }
 
+    /// Look up a SERVER-side captured agent session for `pane_id` and return its
+    /// native resume command as JSON (a null value when nothing was captured —
+    /// the caller treats that the same as the local resume returning `None` and
+    /// falls back to a fresh spawn). The Arc is cloned out of the lock first so
+    /// the blocking RPC never holds the manager mutex.
+    pub fn agent_session_resume(&self, host: &str, pane_id: &str) -> AppResult<serde_json::Value> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .agent_session_resume(pane_id)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        if let Some(err) = resp.err {
+            return Err(AppError::Other(err));
+        }
+        // A null `ok` is a legitimate result (no captured session), so pass it
+        // through rather than erroring on absence.
+        Ok(resp.ok.unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Delete the SERVER-side captured session record for `pane_id` (remote
+    /// analogue of the local `agent_session_forget`).
+    pub fn agent_session_forget(&self, host: &str, pane_id: &str) -> AppResult<()> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .agent_session_forget(pane_id)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        check_ok(resp)
+    }
+
     /// Generic git router: forward `method` + `params` to the remote daemon's
     /// git dispatch and return its `ok` value (mapping a daemon-side `err` or a
     /// missing result to an `AppError`). One router keeps the 16 git operations

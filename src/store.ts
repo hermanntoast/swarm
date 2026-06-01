@@ -739,7 +739,18 @@ export const useStore = create<State>((set, get) => {
               // session *and* the user's flags come back. Takes precedence over the
               // persisted pane kind (a shell pane that ran Claude restores as
               // Claude). Claude additionally keeps swarm's notification settings.
-              const captured = await api.agentSessionResume(sp.paneId).catch(() => null);
+              // A remote pane's session was captured on the SERVER (by the
+              // daemon's `swarm-remote --notify-helper session-start` hook), so
+              // its resume lookup must route to the remote daemon — not the local
+              // ~/.swarm. Same returned shape, so the rebuild below is identical.
+              // A failed/absent remote lookup falls back to a fresh spawn, the
+              // existing "no captured session" behaviour.
+              const captured =
+                repo.location.kind === "remote"
+                  ? await api
+                      .remoteAgentSessionResume(repo.location.host, sp.paneId)
+                      .catch(() => null)
+                  : await api.agentSessionResume(sp.paneId).catch(() => null);
               if (captured) {
                 const a = agents.find((x) => x.id === captured.agent);
                 const args =
