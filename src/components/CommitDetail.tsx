@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
-import { api } from "../lib/ipc";
+import { makeGitApi } from "../lib/git";
 import { tokenize } from "../lib/diff";
-import type { CommitDetail as Detail } from "../lib/types";
+import type { CommitDetail as Detail, Location } from "../lib/types";
 
 function tokClass(kind: string): string {
   switch (kind) {
@@ -71,10 +71,12 @@ function parseCommitPatch(patch: string): FileDiff[] {
 }
 
 export function CommitDetail({
+  location,
   repoPath,
   oid,
   onClose,
 }: {
+  location: Location;
   repoPath: string;
   oid: string;
   onClose: () => void;
@@ -94,14 +96,15 @@ export function CommitDetail({
     setDetail(null);
     setTruncated(false);
     let cancelled = false;
+    const git = makeGitApi(location);
     const t = setTimeout(() => {
-      api
+      git
         .commitDetail(repoPath, oid)
         .then((d) => {
           if (!cancelled) setDetail(d);
         })
         .catch(() => {});
-      api
+      git
         .commitDiff(repoPath, oid)
         .then((d) => {
           if (cancelled) return;
@@ -114,7 +117,7 @@ export function CommitDetail({
       cancelled = true;
       clearTimeout(t);
     };
-  }, [repoPath, oid]);
+  }, [location, repoPath, oid]);
 
   const files = useMemo(() => parseCommitPatch(patch), [patch]);
   if (!detail)

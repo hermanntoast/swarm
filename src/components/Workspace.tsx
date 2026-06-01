@@ -210,6 +210,7 @@ export function Workspace() {
         {ws?.editor.type === "diff" && (
           <div className="animate-fade-rise absolute inset-0">
             <DiffEditor
+              location={ws.repo.location}
               repoPath={ws.repo.path}
               file={ws.editor.file}
               staged={ws.editor.staged}
@@ -225,7 +226,12 @@ export function Workspace() {
 
         {ws?.editor.type === "commit" && (
           <div className="animate-fade-rise absolute inset-0">
-            <CommitDetail repoPath={ws.repo.path} oid={ws.editor.oid} onClose={showTerminal} />
+            <CommitDetail
+              location={ws.repo.location}
+              repoPath={ws.repo.path}
+              oid={ws.editor.oid}
+              onClose={showTerminal}
+            />
           </div>
         )}
 

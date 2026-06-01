@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
-import { api } from "../lib/ipc";
+import { makeGitApi } from "../lib/git";
 import { buildGraph, laneColor } from "../lib/graph";
 import { useActiveWorkspace, useStore } from "../store";
 import { confirmDialog, promptDialog } from "../lib/dialog";
@@ -103,7 +103,7 @@ export function GraphPanel() {
       return;
     }
     setLoading(true);
-    api
+    makeGitApi(ws.repo.location)
       .gitLog(ws.repo.path, 300)
       .then(setCommits)
       .finally(() => setLoading(false));

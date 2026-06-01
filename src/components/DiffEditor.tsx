@@ -2,9 +2,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Columns2, X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { api } from "../lib/ipc";
+import { makeGitApi } from "../lib/git";
 import { shouldWordDiff, tokenize, wordDiff, type Seg } from "../lib/diff";
-import type { DiffHunk, DiffLine } from "../lib/types";
+import type { DiffHunk, DiffLine, Location } from "../lib/types";
 
 // One flat scroll row: a hunk header, or a single diff line carrying optional
 // word-diff segments (present only when the line is part of a modified pair).
@@ -254,11 +254,13 @@ function SplitRowView({ row }: { row: Extract<SplitRow, { type: "pair" }> }) {
 }
 
 export function DiffEditor({
+  location,
   repoPath,
   file,
   staged,
   onClose,
 }: {
+  location: Location;
   repoPath: string;
   file: string;
   staged: boolean;
@@ -291,7 +293,7 @@ export function DiffEditor({
   useEffect(() => {
     setLoading(true);
     setTruncated(false);
-    api
+    makeGitApi(location)
       .fileDiffHunks(repoPath, file, staged)
       .then((b) => {
         setHunks(b.hunks);
@@ -299,7 +301,7 @@ export function DiffEditor({
       })
       .catch(() => setHunks([]))
       .finally(() => setLoading(false));
-  }, [repoPath, file, staged]);
+  }, [location, repoPath, file, staged]);
 
   const rows = useMemo(() => buildRows(hunks), [hunks]);
   const splitRows = useMemo(() => buildSplitRows(hunks), [hunks]);
