@@ -14,19 +14,24 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use swarm_core::error::{AppError, AppResult};
-use swarm_core::remote::{RemoteConnection, RemoteHost};
+use swarm_core::remote::{RemoteConnection, RemoteHost, ServerContext};
 use swarm_core::rpc::Response;
 use swarm_core::terminal::SpawnResult;
 use tauri::ipc::InvokeResponseBody;
 use tauri::{AppHandle, Emitter};
+
+/// An open connection paired with the SERVER-side launch context fetched once at
+/// connect, as held in the `conns` map.
+type ConnEntry = (Arc<RemoteConnection>, ServerContext);
 
 /// One live SSH connection per host plus the `pane_id -> Channel` routes shared
 /// with each connection's frame callback. Cloning is cheap (Arc clones); Tauri
 /// hands `State<RemoteManager>` to every command.
 #[derive(Clone, Default)]
 pub struct RemoteManager {
-    /// host string -> the open connection driving its remote daemon.
-    conns: Arc<parking_lot::Mutex<HashMap<String, Arc<RemoteConnection>>>>,
+    /// host string -> the open connection driving its remote daemon, paired with
+    /// the SERVER-side launch context fetched once at connect.
+    conns: Arc<parking_lot::Mutex<HashMap<String, ConnEntry>>>,
     /// pane id -> the renderer channel its remote grid frames stream into. The
     /// frame callback (registered at `connect`) reads this map, so a `pty_spawn`
     /// only needs to insert the route before issuing the RPC.
@@ -38,9 +43,9 @@ impl RemoteManager {
     /// The connection's `on_pty_frame` looks the pane's channel up in the shared
     /// `routes` map and forwards the raw grid bytes verbatim; `on_event` emits
     /// `remote:event` to the frontend. Blocks on ssh/scp.
-    pub fn connect(&self, app: AppHandle, host: &str) -> AppResult<()> {
-        if self.conns.lock().contains_key(host) {
-            return Ok(());
+    pub fn connect(&self, app: AppHandle, host: &str) -> AppResult<ServerContext> {
+        if let Some((_, ctx)) = self.conns.lock().get(host) {
+            return Ok(ctx.clone());
         }
 
         let helper = resolve_helper()?;
@@ -62,8 +67,26 @@ impl RemoteManager {
         let conn = RemoteConnection::open(&remote_host, &ssh_dir, &helper, on_pty_frame, on_event)
             .map_err(|e| AppError::Other(e.to_string()))?;
 
-        self.conns.lock().insert(host.to_string(), Arc::new(conn));
-        Ok(())
+        // Fetch the SERVER-side launch context once, up front: a remote agent pane
+        // needs the *remote* swarm bin / events dir / codex home, not the local
+        // ones. Cached on the connection so later panes don't re-RPC.
+        let ctx = conn
+            .server_context()
+            .map_err(|e| AppError::Other(e.to_string()))?;
+
+        self.conns
+            .lock()
+            .insert(host.to_string(), (Arc::new(conn), ctx.clone()));
+        Ok(ctx)
+    }
+
+    /// The SERVER-side launch context for an already-connected `host`.
+    pub fn context(&self, host: &str) -> AppResult<ServerContext> {
+        self.conns
+            .lock()
+            .get(host)
+            .map(|(_, ctx)| ctx.clone())
+            .ok_or_else(|| AppError::NotFound(format!("not connected to remote host: {host}")))
     }
 
     /// Spawn a remote PTY for `pane_id` and route its frames into `chan`. Blocks
@@ -130,7 +153,7 @@ impl RemoteManager {
     /// Tear down the connection to `host` (no-op if not connected). The remote
     /// daemon's PTYs survive — `close` only ends this transport.
     pub fn disconnect(&self, host: &str) -> AppResult<()> {
-        let conn = self.conns.lock().remove(host);
+        let conn = self.conns.lock().remove(host).map(|(conn, _)| conn);
         if let Some(conn) = conn {
             // `close` consumes the connection; unwrap the Arc when we hold the
             // last reference. A still-shared Arc (an in-flight blocking call)
@@ -149,7 +172,7 @@ impl RemoteManager {
         self.conns
             .lock()
             .get(host)
-            .cloned()
+            .map(|(conn, _)| conn.clone())
             .ok_or_else(|| AppError::NotFound(format!("not connected to remote host: {host}")))
     }
 }

@@ -17,6 +17,7 @@ use crate::rpc::{
     encode_frame, FrameDecoder, FrameKind, Hello, PtyFramePayload, Request, Response,
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -51,6 +52,21 @@ impl RemoteHost {
             })
             .collect()
     }
+}
+
+/// SERVER-side paths a remote agent launch needs, reported by the remote daemon
+/// via the `server_context` RPC. A remote Claude/Codex pane must point its
+/// injected hooks/`--settings` at these *remote* paths (the daemon's own binary,
+/// its events dir, its codex home) — not the desktop app's local ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerContext {
+    /// Absolute path of the remote `swarm-remote` daemon binary.
+    pub swarm_bin: String,
+    /// Remote `~/.swarm/events` dir (created by the daemon when reporting).
+    pub events_dir: String,
+    /// Remote `~/.swarm/codex-home` dir for the isolated `CODEX_HOME`.
+    pub codex_home: String,
 }
 
 /// Path of the ControlMaster socket for `host` under `ssh_dir` (e.g.
@@ -396,6 +412,20 @@ impl<W: Write + Send + 'static> RpcClient<W> {
     pub fn pty_kill(&self, id: &str, token: &str) -> io::Result<Response> {
         self.call("pty_kill", serde_json::json!({ "id": id, "token": token }))
     }
+
+    /// Fetch the remote's SERVER-side launch paths (helper binary, events dir,
+    /// codex home). An `err` response or a malformed payload maps to an
+    /// `io::Error`.
+    pub fn server_context(&self) -> io::Result<ServerContext> {
+        let resp = self.call("server_context", serde_json::Value::Null)?;
+        if let Some(err) = resp.err {
+            return Err(io_other(err));
+        }
+        let ok = resp
+            .ok
+            .ok_or_else(|| io_other("server_context returned no result"))?;
+        serde_json::from_value(ok).map_err(io_other)
+    }
 }
 
 impl<W: Write + Send + 'static> Drop for RpcClient<W> {
@@ -613,6 +643,11 @@ impl RemoteConnection {
         &self.host
     }
 
+    /// Fetch the remote's SERVER-side launch paths over this connection.
+    pub fn server_context(&self) -> io::Result<ServerContext> {
+        self.client().server_context()
+    }
+
     /// Tear down: kill the bridge and close the ControlMaster. PTYs in the remote
     /// daemon survive (that is the point) — this only ends *this* connection.
     pub fn close(mut self) {
@@ -799,6 +834,22 @@ mod tests {
     }
 
     #[test]
+    fn server_context_round_trips_camel_case_json() {
+        let ctx = ServerContext {
+            swarm_bin: "/root/.swarm-remote/bin/swarm-remote-1".into(),
+            events_dir: "/root/.swarm/events".into(),
+            codex_home: "/root/.swarm/codex-home".into(),
+        };
+        let v = serde_json::to_value(&ctx).unwrap();
+        // Wire keys are camelCase (must match the daemon's JSON literal).
+        assert_eq!(v["swarmBin"], "/root/.swarm-remote/bin/swarm-remote-1");
+        assert_eq!(v["eventsDir"], "/root/.swarm/events");
+        assert_eq!(v["codexHome"], "/root/.swarm/codex-home");
+        let back: ServerContext = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ctx);
+    }
+
+    #[test]
     fn needs_upload_when_absent_or_mismatched_only() {
         let local = "abc123";
         assert!(needs_upload(local, None), "absent => upload");
@@ -894,6 +945,22 @@ mod tests {
             let resp = Response::ok(req.id, serde_json::json!({ "id": "pty-1", "token": "tok" }));
             write_control(&mut srv, &serde_json::to_vec(&resp).unwrap());
 
+            // Read the follow-up server_context request and answer with the
+            // camelCase paths so the client's typed accessor can parse them.
+            let (kind, payload) = read_frame(&mut srv, &mut dec).expect("server_context request");
+            assert_eq!(kind, FrameKind::Control);
+            let req: Request = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(req.method, "server_context");
+            let resp = Response::ok(
+                req.id,
+                serde_json::json!({
+                    "swarmBin": "/root/.swarm-remote/bin/swarm-remote-1",
+                    "eventsDir": "/root/.swarm/events",
+                    "codexHome": "/root/.swarm/codex-home",
+                }),
+            );
+            write_control(&mut srv, &serde_json::to_vec(&resp).unwrap());
+
             // Drop the socket to EOF the client's reader thread. (A bidirectional
             // `UnixStream::try_clone` shares the fd, so the client dropping only
             // its writer clone wouldn't close the connection — the real transport
@@ -924,6 +991,12 @@ mod tests {
         assert!(resp.err.is_none());
         assert_eq!(resp.ok.as_ref().unwrap()["id"], "pty-1");
         assert_eq!(resp.ok.as_ref().unwrap()["token"], "tok");
+
+        // The typed server_context accessor parses the camelCase reply.
+        let ctx = client.server_context().expect("server_context call");
+        assert_eq!(ctx.swarm_bin, "/root/.swarm-remote/bin/swarm-remote-1");
+        assert_eq!(ctx.events_dir, "/root/.swarm/events");
+        assert_eq!(ctx.codex_home, "/root/.swarm/codex-home");
 
         // The pushed frame/event reach the callbacks. They arrive on the reader
         // thread, so poll briefly for them to land.

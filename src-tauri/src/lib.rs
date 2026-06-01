@@ -989,7 +989,7 @@ async fn remote_connect(
     mgr: State<'_, RemoteManager>,
     reg: State<'_, RemoteHostRegistry>,
     host: String,
-) -> AppResult<()> {
+) -> AppResult<swarm_core::remote::ServerContext> {
     // Trust gate (mirrors the workspace path guard): a host is inert until the
     // user confirms it through `register_remote_host`. Without this a subverted
     // webview could make swarm ssh into — and upload a helper binary to — any
@@ -1084,6 +1084,17 @@ async fn remote_disconnect(mgr: State<'_, RemoteManager>, host: String) -> AppRe
     tauri::async_runtime::spawn_blocking(move || mgr.disconnect(&host))
         .await
         .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
+/// The SERVER-side launch context for an already-connected host (helper bin,
+/// events dir, codex home) — fetched once at connect and cached. Lets a remote
+/// agent pane target the remote paths without re-RPCing. Errors if not connected.
+#[tauri::command]
+fn remote_context(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+) -> AppResult<swarm_core::remote::ServerContext> {
+    mgr.context(&host)
 }
 
 /// Register a remote SSH host as trusted, gated on a native confirmation dialog.
@@ -1493,6 +1504,7 @@ pub fn run() {
             remote_pty_resize,
             remote_pty_kill,
             remote_disconnect,
+            remote_context,
             register_remote_host,
             list_remote_hosts,
             remove_remote_host,

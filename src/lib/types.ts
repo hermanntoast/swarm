@@ -219,6 +219,16 @@ export interface IntegrationPreview {
   removed: string;
 }
 
+// SERVER-side paths a remote host reports at connect (`remoteConnect`). A remote
+// agent pane points its injected hooks/`--settings` at these *remote* paths — the
+// daemon's own binary, its events dir, its codex home — not the desktop's local
+// ones. Mirrors `swarm_core::remote::ServerContext` (camelCase wire keys).
+export interface RemoteContext {
+  swarmBin: string;
+  eventsDir: string;
+  codexHome: string;
+}
+
 // A streamed terminal frame (wire v2). `full` replaces every row; `delta` patches
 // only the rows in `lines` (the ones the emulator reported as damaged).
 export interface WireUpdate {

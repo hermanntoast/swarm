@@ -12,6 +12,7 @@ import type {
   IntegrationStatus,
   PrSummary,
   PtyHandle,
+  RemoteContext,
   RepoInfo,
   ResumeCommand,
   StatusAndStats,
@@ -190,8 +191,13 @@ export const api = {
   // seed an "add remote host" picker.
   sshConfigHosts: () => invoke<string[]>("ssh_config_hosts"),
   // Open (and bootstrap) the SSH connection to a registered host. Refused by
-  // Rust unless the host was registered via `registerRemoteHost`.
-  remoteConnect: (host: string) => invoke<void>("remote_connect", { host }),
+  // Rust unless the host was registered via `registerRemoteHost`. Returns the
+  // host's SERVER-side launch paths (helper bin, events dir, codex home) so a
+  // remote agent pane can target them instead of the local ones.
+  remoteConnect: (host: string) => invoke<RemoteContext>("remote_connect", { host }),
+  // The cached SERVER-side launch paths for an already-connected host (errors if
+  // not connected). `remoteConnect` returns the same value at connect time.
+  remoteContext: (host: string) => invoke<RemoteContext>("remote_context", { host }),
   // Tear down the connection (the remote daemon's PTYs survive).
   remoteDisconnect: (host: string) => invoke<void>("remote_disconnect", { host }),
   // Spawn a remote PTY whose grid frames stream into `onUpdate` — the SAME

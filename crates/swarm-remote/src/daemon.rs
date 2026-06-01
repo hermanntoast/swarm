@@ -347,8 +347,35 @@ fn dispatch(
                 Err(e) => Response::err(req.id, e.to_string()),
             }
         }
+        "server_context" => server_context(req.id),
         other => Response::err(req.id, format!("unknown method: {other}")),
     }
+}
+
+/// Report the SERVER-side paths a remote agent launch needs: this daemon's own
+/// binary (so injected `--settings` hooks call the *remote* swarm-remote, not the
+/// desktop's local bin), the events dir, and the codex home. The events dir is
+/// created best-effort so a hook can write to it immediately.
+fn server_context(id: u64) -> Response {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => return Response::err(id, format!("current_exe failed: {e}")),
+    };
+    let home = match dirs_home() {
+        Ok(h) => h,
+        Err(e) => return Response::err(id, e.to_string()),
+    };
+    let events_dir = home.join(".swarm").join("events");
+    let codex_home = home.join(".swarm").join("codex-home");
+    let _ = std::fs::create_dir_all(&events_dir);
+    Response::ok(
+        id,
+        serde_json::json!({
+            "swarmBin": exe,
+            "eventsDir": events_dir.to_string_lossy(),
+            "codexHome": codex_home.to_string_lossy(),
+        }),
+    )
 }
 
 fn str_field(v: &serde_json::Value, key: &str, default: &str) -> String {
