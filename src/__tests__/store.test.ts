@@ -52,6 +52,8 @@ vi.mock("../lib/ipc", () => ({
     registerRemoteHost: vi.fn(),
     remoteConnect: vi.fn(),
     remoteGit: vi.fn(),
+    remoteWatchWorktree: vi.fn(() => Promise.resolve()),
+    remoteUnwatchWorktree: vi.fn(() => Promise.resolve()),
   },
 }));
 

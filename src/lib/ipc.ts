@@ -226,6 +226,28 @@ export const api = {
     invoke<void>("remote_pty_resize", { host, id: handle.id, token: handle.token, cols, rows }),
   remotePtyKill: (host: string, handle: PtyHandle) =>
     invoke<void>("remote_pty_kill", { host, id: handle.id, token: handle.token }),
+  remotePtyScroll: (host: string, handle: PtyHandle, delta: number) =>
+    invoke<void>("remote_pty_scroll", { host, id: handle.id, token: handle.token, delta }),
+  remotePtySelectionText: (
+    host: string,
+    handle: PtyHandle,
+    start: [number, number],
+    end: [number, number],
+  ) =>
+    invoke<string>("remote_pty_selection_text", {
+      host,
+      id: handle.id,
+      token: handle.token,
+      start,
+      end,
+    }),
+  remotePtySetVisible: (host: string, handle: PtyHandle, visible: boolean) =>
+    invoke<void>("remote_pty_set_visible", { host, id: handle.id, token: handle.token, visible }),
+  // Persist a pasted image to the REMOTE server's clipboard dir and return the
+  // server path — the remote analogue of `saveClipboardImage` (the agent runs on
+  // the server, so the file must live there for it to read off disk).
+  remoteSaveClipboardImage: (host: string, data: string, ext: string) =>
+    invoke<string>("remote_save_clipboard_image", { host, data, ext }),
   // Dispatch any git method to a connected remote host through one command. The
   // remote daemon runs the operation via libgit2 on the server; `method` is a
   // `swarm_core::git` op name (e.g. "status_and_stats", "commit") and `params`

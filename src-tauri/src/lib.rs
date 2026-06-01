@@ -1077,6 +1077,57 @@ fn remote_pty_kill(
     mgr.pty_kill(&host, &id, &token)
 }
 
+#[tauri::command]
+fn remote_pty_scroll(
+    mgr: State<RemoteManager>,
+    host: String,
+    id: String,
+    token: String,
+    delta: i32,
+) -> AppResult<()> {
+    mgr.pty_scroll(&host, &id, &token, delta)
+}
+
+#[tauri::command]
+fn remote_pty_selection_text(
+    mgr: State<RemoteManager>,
+    host: String,
+    id: String,
+    token: String,
+    start: (usize, usize),
+    end: (usize, usize),
+) -> AppResult<String> {
+    mgr.pty_selection_text(&host, &id, &token, start, end)
+}
+
+#[tauri::command]
+fn remote_pty_set_visible(
+    mgr: State<RemoteManager>,
+    host: String,
+    id: String,
+    token: String,
+    visible: bool,
+) -> AppResult<()> {
+    mgr.pty_set_visible(&host, &id, &token, visible)
+}
+
+/// Persist a pasted image to the REMOTE server's `~/.swarm/clipboard` and return
+/// the server path the remote PTY pastes — the local `save_clipboard_image`
+/// analogue for a remote pane (the agent runs on the server, so the file must
+/// live there). The RPC blocks on the network, hence the blocking pool.
+#[tauri::command]
+async fn remote_save_clipboard_image(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    data: String,
+    ext: String,
+) -> AppResult<String> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.save_clipboard_image(&host, &data, &ext))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
 /// Tear down the connection to `host` (the remote daemon's PTYs survive). The
 /// `close()` runs ssh control ops, so off-thread.
 #[tauri::command]
@@ -1555,6 +1606,10 @@ pub fn run() {
             remote_pty_write,
             remote_pty_resize,
             remote_pty_kill,
+            remote_pty_scroll,
+            remote_pty_selection_text,
+            remote_pty_set_visible,
+            remote_save_clipboard_image,
             remote_disconnect,
             remote_context,
             remote_git,

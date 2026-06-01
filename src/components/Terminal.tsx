@@ -404,7 +404,7 @@ export function Terminal({
           // attach, but mark ready now so there's no spinner flash on re-attach.
           setReady(true);
           useStore.getState().bindPty(pane.paneId, handle);
-          api.ptySetVisible(handle, visibleRef.current).catch(() => {});
+          pty.setVisible(handle, visibleRef.current).catch(() => {});
           requestFit();
           return;
         } catch {
@@ -431,7 +431,7 @@ export function Terminal({
         lastSent.current = { cols, rows };
         applyCanvasSize(cols, rows);
         useStore.getState().bindPty(pane.paneId, handle);
-        api.ptySetVisible(handle, cancelled ? false : visibleRef.current).catch(() => {});
+        pty.setVisible(handle, cancelled ? false : visibleRef.current).catch(() => {});
         requestFit();
       } catch {
         if (!cancelled) setExited(true);
@@ -440,7 +440,7 @@ export function Terminal({
 
     return () => {
       cancelled = true;
-      if (ptyHandleRef.current) api.ptySetVisible(ptyHandleRef.current, false).catch(() => {});
+      if (ptyHandleRef.current) pty.setVisible(ptyHandleRef.current, false).catch(() => {});
       if (raf.current) {
         cancelAnimationFrame(raf.current);
         raf.current = undefined;
@@ -548,7 +548,7 @@ export function Terminal({
 
   useEffect(() => {
     const id = ptyHandleRef.current;
-    if (id) api.ptySetVisible(id, visible).catch(() => {});
+    if (id) pty.setVisible(id, visible).catch(() => {});
     if (visible) {
       // Cancel any pending teardown first — a quick flip back mustn't release after
       // we've decided to show. Restore is never debounced (instant repaint).
@@ -584,7 +584,7 @@ export function Terminal({
     const id = ptyHandleRef.current;
     if (!sel || !id) return;
     try {
-      const text = await api.ptySelectionText(
+      const text = await pty.selectionText(
         id,
         [sel.start.row, sel.start.col],
         [sel.end.row, sel.end.col],
@@ -609,7 +609,7 @@ export function Terminal({
       const id = ptyHandleRef.current;
       if (id) {
         // Typing snaps the viewport back to the live tail (matches every terminal).
-        if (gridRef.current.displayOffset > 0) api.ptyScroll(id, -1_000_000).catch(() => {});
+        if (gridRef.current.displayOffset > 0) pty.scroll(id, -1_000_000).catch(() => {});
         pty.write(id, seq);
       }
       clearSelection();
@@ -687,7 +687,13 @@ export function Terminal({
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (bytes.length === 0) return;
-      const path = await api.saveClipboardImage(bytesToBase64(bytes), ext);
+      // A remote agent reads the image off the SERVER's disk, so persist it there
+      // and paste the server path; a local pane writes to the local clipboard dir.
+      const data = bytesToBase64(bytes);
+      const path =
+        location.kind === "remote"
+          ? await api.remoteSaveClipboardImage(location.host, data, ext)
+          : await api.saveClipboardImage(data, ext);
       // Pane changed (and so the PTY's token rotated, or the pane is gone)
       // while we were saving: drop the paste, it would be rejected anyway.
       if (ptyHandleRef.current?.id !== handle.id) return;
@@ -877,7 +883,7 @@ export function Terminal({
       return;
     }
     if (wheelScrollsBuffer(g.mode)) {
-      api.ptyScroll(id, up ? lines : -lines).catch(() => {});
+      pty.scroll(id, up ? lines : -lines).catch(() => {});
       return;
     }
     const fb = wheelFallback(g.mode, up, lines);

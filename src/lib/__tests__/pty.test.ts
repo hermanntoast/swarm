@@ -10,10 +10,16 @@ vi.mock("../ipc", () => ({
     ptySpawn: vi.fn(),
     ptyWrite: vi.fn(),
     ptyResize: vi.fn(),
+    ptyScroll: vi.fn(),
+    ptySelectionText: vi.fn(),
+    ptySetVisible: vi.fn(),
     ptyKill: vi.fn(),
     remotePtySpawn: vi.fn(),
     remotePtyWrite: vi.fn(),
     remotePtyResize: vi.fn(),
+    remotePtyScroll: vi.fn(),
+    remotePtySelectionText: vi.fn(),
+    remotePtySetVisible: vi.fn(),
     remotePtyKill: vi.fn(),
   },
 }));
@@ -46,6 +52,15 @@ describe("makePtyApi — local", () => {
     await pty.resize(HANDLE, 100, 40);
     expect(m.ptyResize).toHaveBeenCalledWith(HANDLE, 100, 40);
 
+    await pty.scroll(HANDLE, -5);
+    expect(m.ptyScroll).toHaveBeenCalledWith(HANDLE, -5);
+
+    await pty.selectionText(HANDLE, [1, 2], [3, 4]);
+    expect(m.ptySelectionText).toHaveBeenCalledWith(HANDLE, [1, 2], [3, 4]);
+
+    await pty.setVisible(HANDLE, false);
+    expect(m.ptySetVisible).toHaveBeenCalledWith(HANDLE, false);
+
     await pty.kill(HANDLE);
     expect(m.ptyKill).toHaveBeenCalledWith(HANDLE);
 
@@ -53,6 +68,9 @@ describe("makePtyApi — local", () => {
     expect(m.remotePtySpawn).not.toHaveBeenCalled();
     expect(m.remotePtyWrite).not.toHaveBeenCalled();
     expect(m.remotePtyResize).not.toHaveBeenCalled();
+    expect(m.remotePtyScroll).not.toHaveBeenCalled();
+    expect(m.remotePtySelectionText).not.toHaveBeenCalled();
+    expect(m.remotePtySetVisible).not.toHaveBeenCalled();
     expect(m.remotePtyKill).not.toHaveBeenCalled();
   });
 });
@@ -72,6 +90,15 @@ describe("makePtyApi — remote", () => {
     await pty.resize(HANDLE, 120, 50);
     expect(m.remotePtyResize).toHaveBeenCalledWith("build-box", HANDLE, 120, 50);
 
+    await pty.scroll(HANDLE, 10);
+    expect(m.remotePtyScroll).toHaveBeenCalledWith("build-box", HANDLE, 10);
+
+    await pty.selectionText(HANDLE, [0, 0], [2, 5]);
+    expect(m.remotePtySelectionText).toHaveBeenCalledWith("build-box", HANDLE, [0, 0], [2, 5]);
+
+    await pty.setVisible(HANDLE, true);
+    expect(m.remotePtySetVisible).toHaveBeenCalledWith("build-box", HANDLE, true);
+
     await pty.kill(HANDLE);
     expect(m.remotePtyKill).toHaveBeenCalledWith("build-box", HANDLE);
 
@@ -79,6 +106,9 @@ describe("makePtyApi — remote", () => {
     expect(m.ptySpawn).not.toHaveBeenCalled();
     expect(m.ptyWrite).not.toHaveBeenCalled();
     expect(m.ptyResize).not.toHaveBeenCalled();
+    expect(m.ptyScroll).not.toHaveBeenCalled();
+    expect(m.ptySelectionText).not.toHaveBeenCalled();
+    expect(m.ptySetVisible).not.toHaveBeenCalled();
     expect(m.ptyKill).not.toHaveBeenCalled();
   });
 

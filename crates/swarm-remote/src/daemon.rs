@@ -54,6 +54,11 @@ fn restrict_dir(path: &std::path::Path) {
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
 }
 
+fn restrict_file(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
 // ---------------------------------------------------------------------------
 // Socket-backed sinks: relay a PTY's frames/events to the attached bridge.
 // ---------------------------------------------------------------------------
@@ -425,6 +430,39 @@ fn dispatch(
                 Err(e) => Response::err(req.id, e.to_string()),
             }
         }
+        "pty_scroll" => {
+            let id = str_field(&req.params, "id", "");
+            let token = str_field(&req.params, "token", "");
+            let delta = i32_field(&req.params, "delta", 0);
+            match manager.scroll(&id, &token, delta) {
+                Ok(()) => Response::ok(req.id, serde_json::Value::Null),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "pty_selection_text" => {
+            let id = str_field(&req.params, "id", "");
+            let token = str_field(&req.params, "token", "");
+            let start = cell_field(&req.params, "start");
+            let end = cell_field(&req.params, "end");
+            match manager.selection_text(&id, &token, start, end) {
+                Ok(text) => Response::ok(req.id, serde_json::Value::String(text)),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "pty_set_visible" => {
+            let id = str_field(&req.params, "id", "");
+            let token = str_field(&req.params, "token", "");
+            let visible = req
+                .params
+                .get("visible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match manager.set_visible(&id, &token, visible) {
+                Ok(()) => Response::ok(req.id, serde_json::Value::Null),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "save_clipboard_image" => save_clipboard_image(&req.params, req.id, ids),
         "watch_worktree" => {
             let workspace_id = str_field(&req.params, "workspaceId", "");
             let path = str_field(&req.params, "path", "");
@@ -615,6 +653,80 @@ fn u16_field(v: &serde_json::Value, key: &str, default: u16) -> u16 {
         .and_then(|x| x.as_u64())
         .map(|n| n.min(u16::MAX as u64) as u16)
         .unwrap_or(default)
+}
+
+/// Read a signed integer field (clamped to `i32`), used by `pty_scroll`'s delta —
+/// the desktop sends large magnitudes (e.g. `-1_000_000`) to snap to the tail.
+fn i32_field(v: &serde_json::Value, key: &str, default: i32) -> i32 {
+    v.get(key)
+        .and_then(|x| x.as_i64())
+        .map(|n| n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+        .unwrap_or(default)
+}
+
+/// Read a `[row, col]` cell pair (the selection endpoints `pty_selection_text`
+/// takes). A missing/short array reads as the origin `(0, 0)`.
+fn cell_field(v: &serde_json::Value, key: &str) -> (usize, usize) {
+    let arr = v.get(key).and_then(|x| x.as_array());
+    let at = |i: usize| {
+        arr.and_then(|a| a.get(i))
+            .and_then(|x| x.as_u64())
+            .map(|n| n.min(usize::MAX as u64) as usize)
+            .unwrap_or(0)
+    };
+    (at(0), at(1))
+}
+
+/// Per-paste size cap for clipboard images. Mirrors the desktop's
+/// `MAX_CLIPBOARD_IMAGE_BYTES` (32 MiB): well above any screenshot, well below
+/// where the base64 round-trip costs a noticeable fraction of a second.
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Persist a base64 clipboard image to the SERVER's `~/.swarm/clipboard` and
+/// reply with the absolute server path the desktop pastes into the remote PTY.
+/// Mirrors `src-tauri/src/lib.rs::save_clipboard_image`: decode, 32 MiB cap,
+/// dir created `0700`, extension allowlisted (default `png`). The filename uses
+/// the shared id counter (no Date/random — keeps the musl build dependency-free).
+fn save_clipboard_image(p: &serde_json::Value, req_id: u64, ids: &Arc<AtomicU64>) -> Response {
+    use base64::Engine as _;
+    let data = str_field(p, "data", "");
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+        Ok(b) => b,
+        Err(e) => return Response::err(req_id, format!("invalid image data: {e}")),
+    };
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Response::err(
+            req_id,
+            format!(
+                "image too large: {} bytes (max {} bytes)",
+                bytes.len(),
+                MAX_CLIPBOARD_IMAGE_BYTES
+            ),
+        );
+    }
+    let home = match dirs_home() {
+        Ok(h) => h,
+        Err(e) => return Response::err(req_id, e.to_string()),
+    };
+    let dir = home.join(".swarm").join("clipboard");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return Response::err(req_id, e.to_string());
+    }
+    restrict_dir(&dir);
+    let ext = match str_field(p, "ext", "png").to_ascii_lowercase().as_str() {
+        e @ ("png" | "jpg" | "jpeg" | "gif" | "webp" | "tiff" | "bmp") => e.to_string(),
+        _ => "png".to_string(),
+    };
+    let n = ids.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("paste-{n}.{ext}"));
+    if let Err(e) = std::fs::write(&path, &bytes) {
+        return Response::err(req_id, e.to_string());
+    }
+    restrict_file(&path);
+    Response::ok(
+        req_id,
+        serde_json::Value::String(path.to_string_lossy().into_owned()),
+    )
 }
 
 /// Field helpers used only by the git dispatch (gated to keep the transport-only

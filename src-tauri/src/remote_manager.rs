@@ -177,6 +177,60 @@ impl RemoteManager {
         check_ok(resp)
     }
 
+    /// Scroll a live remote PTY's viewport by `delta` lines (token checked by the
+    /// remote daemon).
+    pub fn pty_scroll(&self, host: &str, id: &str, token: &str, delta: i32) -> AppResult<()> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .pty_scroll(id, token, delta)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        check_ok(resp)
+    }
+
+    /// Extract the text between two viewport cells from a remote PTY (token
+    /// checked by the remote daemon). Returns the selected string directly.
+    pub fn pty_selection_text(
+        &self,
+        host: &str,
+        id: &str,
+        token: &str,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> AppResult<String> {
+        let conn = self.conn(host)?;
+        conn.client()
+            .pty_selection_text(id, token, start, end)
+            .map_err(|e| AppError::Other(e.to_string()))
+    }
+
+    /// Show/hide a live remote PTY (token checked by the remote daemon).
+    pub fn pty_set_visible(
+        &self,
+        host: &str,
+        id: &str,
+        token: &str,
+        visible: bool,
+    ) -> AppResult<()> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .pty_set_visible(id, token, visible)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        check_ok(resp)
+    }
+
+    /// Persist a base64 clipboard image to the SERVER's `~/.swarm/clipboard` and
+    /// return the absolute server path (so a remote agent reads the image off the
+    /// server's own disk). The Arc is cloned out of the lock first so the blocking
+    /// RPC never holds the manager mutex.
+    pub fn save_clipboard_image(&self, host: &str, data: &str, ext: &str) -> AppResult<String> {
+        let conn = self.conn(host)?;
+        conn.client()
+            .save_clipboard_image(data, ext)
+            .map_err(|e| AppError::Other(e.to_string()))
+    }
+
     /// Generic git router: forward `method` + `params` to the remote daemon's
     /// git dispatch and return its `ok` value (mapping a daemon-side `err` or a
     /// missing result to an `AppError`). One router keeps the 16 git operations

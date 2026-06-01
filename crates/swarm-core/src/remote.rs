@@ -419,6 +419,69 @@ impl<W: Write + Send + 'static> RpcClient<W> {
         self.call("pty_kill", serde_json::json!({ "id": id, "token": token }))
     }
 
+    /// Scroll a live PTY's viewport by `delta` lines (>0 = back into history).
+    pub fn pty_scroll(&self, id: &str, token: &str, delta: i32) -> io::Result<Response> {
+        self.call(
+            "pty_scroll",
+            serde_json::json!({ "id": id, "token": token, "delta": delta }),
+        )
+    }
+
+    /// Extract the text between two 0-based viewport cells (`[row, col]`),
+    /// resolved through the current scroll offset by the daemon. Returns the
+    /// selected text from the `ok` payload (a JSON string), or an `io::Error` on
+    /// a daemon-side `err` / malformed reply.
+    pub fn pty_selection_text(
+        &self,
+        id: &str,
+        token: &str,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> io::Result<String> {
+        let resp = self.call(
+            "pty_selection_text",
+            serde_json::json!({
+                "id": id,
+                "token": token,
+                "start": [start.0, start.1],
+                "end": [end.0, end.1],
+            }),
+        )?;
+        if let Some(err) = resp.err {
+            return Err(io_other(err));
+        }
+        match resp.ok {
+            Some(serde_json::Value::String(s)) => Ok(s),
+            _ => Err(io_other("pty_selection_text returned no string")),
+        }
+    }
+
+    /// Show/hide a live PTY: a hidden pane's render thread stops snapshotting, so
+    /// it neither streams frames nor burns CPU (gated by its sealed `token`).
+    pub fn pty_set_visible(&self, id: &str, token: &str, visible: bool) -> io::Result<Response> {
+        self.call(
+            "pty_set_visible",
+            serde_json::json!({ "id": id, "token": token, "visible": visible }),
+        )
+    }
+
+    /// Persist a base64 clipboard image to the SERVER's `~/.swarm/clipboard` and
+    /// return the absolute server path the desktop pastes into the remote PTY.
+    /// A daemon-side `err` or a malformed reply maps to an `io::Error`.
+    pub fn save_clipboard_image(&self, data: &str, ext: &str) -> io::Result<String> {
+        let resp = self.call(
+            "save_clipboard_image",
+            serde_json::json!({ "data": data, "ext": ext }),
+        )?;
+        if let Some(err) = resp.err {
+            return Err(io_other(err));
+        }
+        match resp.ok {
+            Some(serde_json::Value::String(s)) => Ok(s),
+            _ => Err(io_other("save_clipboard_image returned no path")),
+        }
+    }
+
     /// Start (or replace) a worktree watcher on the remote daemon. The daemon
     /// installs a sink targeting THIS connection's transport, so the debounced
     /// `fs_changed` events reach this bridge's `on_event` callback.

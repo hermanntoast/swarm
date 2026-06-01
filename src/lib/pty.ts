@@ -21,6 +21,9 @@ export interface PtyApi {
   spawn(opts: PtySpawnOpts, onUpdate: (u: WireUpdate) => void): Promise<PtyHandle>;
   write(handle: PtyHandle, data: string): Promise<void>;
   resize(handle: PtyHandle, cols: number, rows: number): Promise<void>;
+  scroll(handle: PtyHandle, delta: number): Promise<void>;
+  selectionText(handle: PtyHandle, start: [number, number], end: [number, number]): Promise<string>;
+  setVisible(handle: PtyHandle, visible: boolean): Promise<void>;
   kill(handle: PtyHandle): Promise<void>;
 }
 
@@ -36,6 +39,9 @@ export function makePtyApi(location: Location): PtyApi {
       spawn: (opts, onUpdate) => api.remotePtySpawn(host, opts, onUpdate),
       write: (handle, data) => api.remotePtyWrite(host, handle, data),
       resize: (handle, cols, rows) => api.remotePtyResize(host, handle, cols, rows),
+      scroll: (handle, delta) => api.remotePtyScroll(host, handle, delta),
+      selectionText: (handle, start, end) => api.remotePtySelectionText(host, handle, start, end),
+      setVisible: (handle, visible) => api.remotePtySetVisible(host, handle, visible),
       kill: (handle) => api.remotePtyKill(host, handle),
     };
   }
@@ -43,6 +49,9 @@ export function makePtyApi(location: Location): PtyApi {
     spawn: (opts, onUpdate) => api.ptySpawn(opts, onUpdate),
     write: (handle, data) => api.ptyWrite(handle, data),
     resize: (handle, cols, rows) => api.ptyResize(handle, cols, rows),
+    scroll: (handle, delta) => api.ptyScroll(handle, delta),
+    selectionText: (handle, start, end) => api.ptySelectionText(handle, start, end),
+    setVisible: (handle, visible) => api.ptySetVisible(handle, visible),
     kill: (handle) => api.ptyKill(handle),
   };
 }
