@@ -21,6 +21,7 @@ import type {
   FileChange,
   PrSummary,
   PtyHandle,
+  RemoteContext,
   RepoInfo,
 } from "./lib/types";
 
@@ -267,6 +268,11 @@ interface State {
   swarmBin: string | null;
   eventsDir: string | null;
   codexHome: string | null;
+  // SERVER-side paths reported by each connected remote host at `remoteConnect`,
+  // keyed by host. A remote workspace's panes derive their launch bin/env from
+  // the host's entry here (see `launchCtx`) so the injected hooks/`--settings`
+  // and `SWARM_EVENT_FILE`/`CODEX_HOME` point at the *daemon's* paths, not ours.
+  remoteContexts: Record<string, RemoteContext>;
   update: UpdateState;
 
   persist(): void;
@@ -433,10 +439,15 @@ export const useStore = create<State>((set, get) => {
 
   // Per-pane env: SWARM_EVENT_FILE wires the generic notification watcher;
   // CODEX_HOME redirects Codex onto our notify-enabled config.
-  const paneEnv = (paneId: string, agentId: string, args?: string[]): [string, string][] => {
+  const paneEnv = (
+    paneId: string,
+    agentId: string,
+    args: string[] | undefined,
+    eventsDir: string | null,
+    codexHome: string | null,
+  ): [string, string][] => {
     const env: [string, string][] = [];
-    const ev = get().eventsDir;
-    if (ev) env.push(["SWARM_EVENT_FILE", `${ev}/${paneId}`]);
+    if (eventsDir) env.push(["SWARM_EVENT_FILE", `${eventsDir}/${paneId}`]);
     // Stamp every PTY with its pane id so an agent's session-start hook can key
     // its capture record to this pane (enables cmux-style resume-on-restart, even
     // for an agent typed by hand into a shell). See src-tauri/agent_session.rs.
@@ -447,9 +458,29 @@ export const useStore = create<State>((set, get) => {
     if (agentId !== "shell" && args && args.length) {
       env.push(["SWARM_AGENT_ARGV_JSON", JSON.stringify(args)]);
     }
-    const ch = get().codexHome;
-    if (agentId === "codex" && ch) env.push(["CODEX_HOME", ch]);
+    if (agentId === "codex" && codexHome) env.push(["CODEX_HOME", codexHome]);
     return env;
+  };
+
+  // The bin/event/codex paths a pane's agent must be launched against. For a
+  // LOCAL workspace these are the desktop's own resolved values (byte-identical
+  // to before this existed). For a REMOTE workspace they are the SERVER paths
+  // the host reported at connect (`remoteContexts[host]`) — so the agent's
+  // hooks/`--settings` and env point at the daemon, not the desktop. Not-yet-
+  // known remote context yields all-null (degraded; restore should reconnect).
+  const launchCtx = (
+    ws: Workspace,
+  ): { swarmBin: string | null; eventsDir: string | null; codexHome: string | null } => {
+    const loc = ws.repo.location;
+    if (loc.kind === "remote") {
+      const ctx = get().remoteContexts[loc.host];
+      return {
+        swarmBin: ctx?.swarmBin ?? null,
+        eventsDir: ctx?.eventsDir ?? null,
+        codexHome: ctx?.codexHome ?? null,
+      };
+    }
+    return { swarmBin: get().swarmBin, eventsDir: get().eventsDir, codexHome: get().codexHome };
   };
 
   const makePane = (ws: Workspace, tabId: string, agent?: AgentDef): Pane => {
@@ -457,7 +488,8 @@ export const useStore = create<State>((set, get) => {
     const paneId = uid("pane");
     const agentId = a?.id ?? "shell";
     const sessionId = agentId === "claude" ? crypto.randomUUID() : undefined;
-    const args = a ? launchArgs(a, sessionId, false, get().swarmBin ?? "swarm") : [];
+    const ctx = launchCtx(ws);
+    const args = a ? launchArgs(a, sessionId, false, ctx.swarmBin ?? "swarm") : [];
     return {
       paneId,
       workspaceId: ws.id,
@@ -470,7 +502,7 @@ export const useStore = create<State>((set, get) => {
       cwd: ws.repo.path,
       attention: false,
       sessionId,
-      env: paneEnv(paneId, agentId, args),
+      env: paneEnv(paneId, agentId, args, ctx.eventsDir, ctx.codexHome),
     };
   };
 
@@ -492,6 +524,7 @@ export const useStore = create<State>((set, get) => {
     swarmBin: null,
     eventsDir: null,
     codexHome: null,
+    remoteContexts: {},
     update: { status: "idle", progress: 0 },
 
     clearError() {
@@ -656,6 +689,14 @@ export const useStore = create<State>((set, get) => {
             // nonexistent dir, and the Workspace placeholder doesn't render the
             // tiling area anyway. Panes come back when the user runs Locate.
             if (repo.missing) continue;
+            // The bin/event/codex paths every pane in this workspace launches
+            // against. Local = the desktop's own values (byte-identical to
+            // before remote support). Remote = the host's reported SERVER paths;
+            // if the host isn't connected yet at restore these are all-null
+            // (degraded — a documented follow-up: remote restore should
+            // reconnect first), so a remote pane comes back without injected
+            // hooks rather than pointing at a wrong local path.
+            const ctx = launchCtx({ repo } as Workspace);
             for (const sp of sw.panes) {
               // A live PTY for this pane means we're recovering from a webview
               // reload (not a fresh launch): bind the surviving PTY's handle to
@@ -683,7 +724,7 @@ export const useStore = create<State>((set, get) => {
                   cwd: sp.cwd,
                   attention: false,
                   sessionId: sp.sessionId,
-                  env: paneEnv(sp.paneId, sp.agentId, sp.args),
+                  env: paneEnv(sp.paneId, sp.agentId, sp.args, ctx.eventsDir, ctx.codexHome),
                 });
                 continue;
               }
@@ -698,7 +739,7 @@ export const useStore = create<State>((set, get) => {
                 const a = agents.find((x) => x.id === captured.agent);
                 const args =
                   captured.agent === "claude"
-                    ? [...captured.args, "--settings", claudeSettings(swarmBin ?? "swarm")]
+                    ? [...captured.args, "--settings", claudeSettings(ctx.swarmBin ?? "swarm")]
                     : captured.args;
                 panes.push({
                   paneId: sp.paneId,
@@ -712,7 +753,7 @@ export const useStore = create<State>((set, get) => {
                   cwd: captured.cwd || sp.cwd,
                   attention: false,
                   sessionId: captured.sessionId,
-                  env: paneEnv(sp.paneId, captured.agent, args),
+                  env: paneEnv(sp.paneId, captured.agent, args, ctx.eventsDir, ctx.codexHome),
                 });
                 continue;
               }
@@ -727,7 +768,7 @@ export const useStore = create<State>((set, get) => {
                 resume = sp.sessionId ? await api.claudeSessionExists(sp.sessionId) : false;
               }
               const args = agent
-                ? launchArgs(agent, sp.sessionId, resume, swarmBin ?? "swarm")
+                ? launchArgs(agent, sp.sessionId, resume, ctx.swarmBin ?? "swarm")
                 : sp.args;
               panes.push({
                 paneId: sp.paneId,
@@ -741,7 +782,7 @@ export const useStore = create<State>((set, get) => {
                 cwd: sp.cwd,
                 attention: false,
                 sessionId: sp.sessionId,
-                env: paneEnv(sp.paneId, sp.agentId, args),
+                env: paneEnv(sp.paneId, sp.agentId, args, ctx.eventsDir, ctx.codexHome),
               });
             }
           }
@@ -827,8 +868,12 @@ export const useStore = create<State>((set, get) => {
         const ok = await api.registerRemoteHost(h);
         if (!ok) return;
         // Open (and bootstrap) the connection. Idempotent server-side, so a
-        // re-add of an already-connected host is a no-op.
-        await api.remoteConnect(h);
+        // re-add of an already-connected host is a no-op. The returned context
+        // carries the host's SERVER paths (its own binary, events dir, codex
+        // home); stash it BEFORE the workspace/pane is created so `makePane` →
+        // `launchCtx` reads it and the remote panes launch against the daemon.
+        const ctx = await api.remoteConnect(h);
+        set((s) => ({ remoteContexts: { ...s.remoteContexts, [h]: ctx } }));
         // Name from the path's basename, but the bare home (`~`) is no name —
         // fall back to the host so the rail square reads as the machine.
         const base = p.split("/").filter(Boolean).pop();

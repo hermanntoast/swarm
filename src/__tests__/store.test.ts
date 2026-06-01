@@ -143,6 +143,7 @@ const INITIAL = {
   swarmBin: null,
   eventsDir: null,
   codexHome: null,
+  remoteContexts: {},
   update: { status: "idle" as const, progress: 0 },
 };
 
@@ -391,6 +392,71 @@ describe("addRemoteWorkspace", () => {
     expect(s().error).toBe("ssh: connection refused");
     expect(s().workspaces).toHaveLength(0);
     expect(s().busy).toBe(false);
+  });
+
+  it("launches a remote Claude pane against the host's SERVER paths, not the desktop's", async () => {
+    // The connect handshake reports the daemon's own binary + dirs. A remote
+    // pane's injected hooks (`--settings`) and `SWARM_EVENT_FILE` must point at
+    // THOSE, never the local desktop values (here deliberately different).
+    useStore.setState({
+      ...INITIAL,
+      agents: [SHELL, CLAUDE],
+      // Local values — a remote pane must NOT pick these up.
+      swarmBin: "/local/swarm",
+      eventsDir: "/local/events",
+      codexHome: "/local/codex",
+    });
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce({
+      swarmBin: "/root/.swarm-remote/bin/swarm-remote-1",
+      eventsDir: "/root/.swarm/events",
+      codexHome: "/root/.swarm/codex-home",
+    });
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    const ws = s().workspaces[0];
+    // Stored under the host so makePane → launchCtx can read it.
+    expect(s().remoteContexts["build-box"]).toEqual({
+      swarmBin: "/root/.swarm-remote/bin/swarm-remote-1",
+      eventsDir: "/root/.swarm/events",
+      codexHome: "/root/.swarm/codex-home",
+    });
+    // Add a Claude pane to the remote workspace and inspect its launch.
+    s().addPane(CLAUDE, ws.id);
+    const pane = s().panes.find((p) => p.agentId === "claude")!;
+    const idx = pane.args.indexOf("--settings");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const settings = JSON.parse(pane.args[idx + 1]);
+    // The notify-helper command references the SERVER bin, not the local one.
+    const stopCmd = settings.hooks.Stop[0].hooks[0].command;
+    expect(stopCmd).toBe('"/root/.swarm-remote/bin/swarm-remote-1" --notify-helper claude-stop');
+    expect(JSON.stringify(settings.hooks)).not.toContain("/local/swarm");
+    // SWARM_EVENT_FILE is rooted at the SERVER events dir.
+    const ev = pane.env.find(([k]) => k === "SWARM_EVENT_FILE");
+    expect(ev?.[1]).toBe(`/root/.swarm/events/${pane.paneId}`);
+  });
+
+  it("launches a remote Codex pane with the host's CODEX_HOME", async () => {
+    const CODEX: AgentDef = {
+      id: "codex",
+      name: "Codex",
+      command: "codex",
+      args: [],
+      installed: true,
+      resume: [],
+    };
+    useStore.setState({ ...INITIAL, agents: [SHELL, CODEX], codexHome: "/local/codex" });
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce({
+      swarmBin: "/root/.swarm-remote/bin/swarm-remote-1",
+      eventsDir: "/root/.swarm/events",
+      codexHome: "/root/.swarm/codex-home",
+    });
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    const ws = s().workspaces[0];
+    s().addPane(CODEX, ws.id);
+    const pane = s().panes.find((p) => p.agentId === "codex")!;
+    const ch = pane.env.find(([k]) => k === "CODEX_HOME");
+    expect(ch?.[1]).toBe("/root/.swarm/codex-home");
   });
 });
 
