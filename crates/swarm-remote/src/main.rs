@@ -22,6 +22,16 @@ fn main() -> io::Result<()> {
         // Direct (no-daemon) stdio serve — protocol debugging only; PTYs do not
         // survive disconnect on this path.
         Some("serve-direct") => serve::serve_stdio(),
+        // A remote agent's completion/notification hooks re-invoke the helper as
+        // `swarm-remote --notify-helper <mode>` (the same contract the desktop
+        // `swarm` binary serves locally) — so a remote Claude/Codex's session
+        // capture + notifications write to the SERVER's ~/.swarm and stream back
+        // over the watcher. Delegates to the shared swarm-core implementation.
+        Some("--notify-helper") => {
+            let rest: Vec<String> = args.collect();
+            swarm_core::notify_helper::run(&rest);
+            Ok(())
+        }
         // The bootstrap probes this to decide whether the on-server binary
         // matches the bundled build before exec'ing it.
         Some("--version") | Some("-V") => {
