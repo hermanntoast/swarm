@@ -237,9 +237,9 @@ fn handle_connection(
     // manager — that is the whole point — but two things have to happen or the
     // bridge process never exits: (1) hide this connection's PTYs so the render
     // threads stop snapshotting into a dead socket, and (2) shut the socket down
-    // so the bridge's read side gets EOF. The sinks still hold socket handles
-    // (the event sink isn't swappable yet), so an explicit shutdown — not just
-    // dropping handles — is what releases the bridge.
+    // so the bridge's read side gets EOF. A live PTY's sinks still hold this
+    // socket's handle until the next bridge reattaches and swaps them out, so an
+    // explicit shutdown — not just dropping handles — is what releases the bridge.
     for (id, token) in owned.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let _ = manager.set_visible(id, token, false);
     }
@@ -392,7 +392,11 @@ fn dispatch(
                 out: out.clone(),
                 pane_id: pane_id.clone(),
             });
-            match manager.reattach(&pane_id, frame_sink) {
+            // Swap in THIS connection's event sink too, so the reconnected bridge
+            // gets the PTY's events (title/exit/notify/attention) — not the dead
+            // socket from the pre-reconnect bridge.
+            let event_sink = Arc::new(SocketEventSink { out: out.clone() });
+            match manager.reattach(&pane_id, frame_sink, event_sink) {
                 Ok(SpawnResult { id, token }) => {
                     owned
                         .lock()

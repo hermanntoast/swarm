@@ -875,13 +875,19 @@ fn pty_spawn(
 /// rotates the token.
 #[tauri::command]
 fn pty_attach(
+    app: AppHandle,
     state: State<TerminalManager>,
     id: String,
     token: String,
     on_update: UpdateChannel,
 ) -> AppResult<()> {
     let frame_sink: Box<dyn FrameSink> = Box::new(TauriFrameSink { chan: on_update });
-    state.attach(&id, &token, frame_sink)
+    // The AppHandle is process-stable, so re-installing a TauriEventSink here is
+    // behaviour-neutral for the local app — it emits exactly as before. The swap
+    // only matters for a remote bridge, whose socket sink actually changes.
+    let event_sink: std::sync::Arc<dyn terminal::EventSink> =
+        std::sync::Arc::new(TauriEventSink { app });
+    state.attach(&id, &token, frame_sink, event_sink)
 }
 
 /// Cross-page reattach for a webview that just reloaded: bind to the PTY
@@ -892,12 +898,18 @@ fn pty_attach(
 /// mutating call. `NotFound` when no PTY survives for that pane.
 #[tauri::command]
 fn pty_reattach(
+    app: AppHandle,
     state: State<TerminalManager>,
     pane_id: String,
     on_update: UpdateChannel,
 ) -> AppResult<SpawnResult> {
     let frame_sink: Box<dyn FrameSink> = Box::new(TauriFrameSink { chan: on_update });
-    state.reattach(&pane_id, frame_sink)
+    // Process-stable AppHandle → behaviour-neutral re-install for the local app
+    // (same emits as before); the swap is what makes a remote reconnect's events
+    // follow the new bridge.
+    let event_sink: std::sync::Arc<dyn terminal::EventSink> =
+        std::sync::Arc::new(TauriEventSink { app });
+    state.reattach(&pane_id, frame_sink, event_sink)
 }
 
 #[tauri::command]

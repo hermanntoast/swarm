@@ -195,10 +195,27 @@ pub struct WireUpdate {
     pub lines: Vec<WireLine>,
 }
 
+/// A swappable handle to the current [`EventSink`] for a session. Boxed Arc
+/// behind a `Mutex` so a reattach can replace the live sink while the reader and
+/// render threads (and the emulator `Proxy`) read the *current* sink through the
+/// same handle at emit time — exactly mirroring how the frame sink swaps. Events
+/// are rare (title/exit/notify/attention, never per-frame), so the extra lock is
+/// negligible. The desktop app's sink is process-stable so its emits are
+/// unchanged; only a remote bridge's per-connection socket sink actually swaps.
+type SharedEventSink = Arc<Mutex<Arc<dyn EventSink>>>;
+
+/// Read the current sink out of a [`SharedEventSink`] and emit one event through
+/// it, holding the lock only long enough to clone the Arc. Used by every emit
+/// site so a reattach's swap is observed on the next event.
+fn emit_event(sink: &SharedEventSink, event: TermEvent) {
+    let current = sink.lock().clone();
+    current.emit(event);
+}
+
 #[derive(Clone)]
 struct Proxy {
     tx: Sender<Vec<u8>>,
-    sink: Arc<dyn EventSink>,
+    sink: SharedEventSink,
     id: String,
 }
 
@@ -213,10 +230,13 @@ impl EventListener for Proxy {
             // it on startup/completion noise. Attention comes from agent Stop hooks
             // (see hooks watcher) and explicit OSC 9/99/777 notifications only.
             Event::Title(title) => {
-                self.sink.emit(TermEvent::Title {
-                    id: self.id.clone(),
-                    title,
-                });
+                emit_event(
+                    &self.sink,
+                    TermEvent::Title {
+                        id: self.id.clone(),
+                        title,
+                    },
+                );
             }
             // OSC 52 copy: a program in the terminal asked to set the system
             // clipboard. Forward the payload to the frontend, which writes it via
@@ -225,10 +245,13 @@ impl EventListener for Proxy {
             // is intentionally never emitted: that path is clipboard exfiltration
             // and stays disabled, mirroring the deliberately-inert bell above.)
             Event::ClipboardStore(_, text) => {
-                self.sink.emit(TermEvent::Clipboard {
-                    id: self.id.clone(),
-                    text,
-                });
+                emit_event(
+                    &self.sink,
+                    TermEvent::Clipboard {
+                        id: self.id.clone(),
+                        text,
+                    },
+                );
             }
             _ => {}
         }
@@ -276,6 +299,13 @@ struct Session {
     /// behind the [`FrameSink`] trait so a remote relay can replace the local
     /// Tauri-channel sink without touching the render path.
     chan: Arc<Mutex<Box<dyn FrameSink>>>,
+    /// The current event sink, shared with the emulator `Proxy` and the
+    /// reader/render threads and swappable on `attach`/`reattach` — the event
+    /// analogue of `chan`. Without this, a daemon PTY's events (title/exit/
+    /// notify/attention) would keep targeting the *spawn-time* sink (a dead
+    /// socket after a remote reconnect) even though its frames followed the
+    /// reattach to the new bridge.
+    event_sink: SharedEventSink,
     /// The stable frontend pane id (`SWARM_PANE_ID`) this PTY backs, if known. A
     /// webview *reload* (WebContent OOM → Tauri auto-reload) keeps this Rust process
     /// — and so every PTY — alive while it wipes the frontend. Tracking the pane id
@@ -697,10 +727,12 @@ impl TerminalManager {
             lines: rows as usize,
         }));
         // One event sink for this session, shared by the emulator proxy and the
-        // reader/render threads. The caller supplies it (the desktop app a Tauri
-        // emitter, a remote helper an RPC relay) — the core never names a concrete
-        // sink.
-        let sink: Arc<dyn EventSink> = event_sink;
+        // reader/render threads through a swappable handle. The caller supplies the
+        // initial sink (the desktop app a Tauri emitter, a remote helper an RPC
+        // relay) — the core never names a concrete sink — and `attach`/`reattach`
+        // swap it so a reconnected bridge's events follow it, just like the frame
+        // sink (`chan`).
+        let sink: SharedEventSink = Arc::new(Mutex::new(event_sink));
         let proxy = Proxy {
             tx: input_tx.clone(),
             sink: sink.clone(),
@@ -731,6 +763,7 @@ impl TerminalManager {
                 token: token.clone(),
                 visible: visible.clone(),
                 chan: chan.clone(),
+                event_sink: sink.clone(),
                 pane_id,
             },
         );
@@ -765,10 +798,13 @@ impl TerminalManager {
                 .and_then(|s| s.child.wait().ok())
                 .map(|st| st.exit_code());
             sessions.lock().remove(&reader_id);
-            reader_sink.emit(TermEvent::Exit {
-                id: reader_id,
-                code,
-            });
+            emit_event(
+                &reader_sink,
+                TermEvent::Exit {
+                    id: reader_id,
+                    code,
+                },
+            );
         });
 
         // Render thread: coalesces a burst of chunks into one frame. It blocks for
@@ -843,14 +879,20 @@ impl TerminalManager {
                     }
                     last_body = body.clone();
                     last_at = Some(now);
-                    sink.emit(TermEvent::Notify {
-                        id: render_id.clone(),
-                        title,
-                        body,
-                    });
-                    sink.emit(TermEvent::Attention {
-                        id: render_id.clone(),
-                    });
+                    emit_event(
+                        &sink,
+                        TermEvent::Notify {
+                            id: render_id.clone(),
+                            title,
+                            body,
+                        },
+                    );
+                    emit_event(
+                        &sink,
+                        TermEvent::Attention {
+                            id: render_id.clone(),
+                        },
+                    );
                 }
 
                 if let Some(update) = update {
@@ -1025,13 +1067,22 @@ impl TerminalManager {
     /// component remounts in the same page (the PTY kept running while it was
     /// unmounted). Cross-page (post-reload) reattach takes the separate
     /// `reattach` path so the token can rotate.
-    pub fn attach(&self, id: &str, token: &str, frame_sink: Box<dyn FrameSink>) -> AppResult<()> {
+    pub fn attach(
+        &self,
+        id: &str,
+        token: &str,
+        frame_sink: Box<dyn FrameSink>,
+        event_sink: Arc<dyn EventSink>,
+    ) -> AppResult<()> {
         let guard = self.sessions.lock();
         let session = guard
             .get(id)
             .ok_or_else(|| AppError::NotFound(format!("terminal '{id}' not found")))?;
         check_token(session, token)?;
         *session.chan.lock() = frame_sink;
+        // Swap the event sink too, so a freshly-bound bridge/page gets this PTY's
+        // events (title/exit/notify/attention), not the stale spawn-time sink.
+        *session.event_sink.lock() = event_sink;
         session.visible.store(true, Ordering::Release);
         let update = {
             let mut t = session.term.lock();
@@ -1052,6 +1103,7 @@ impl TerminalManager {
         &self,
         pane_id: &str,
         frame_sink: Box<dyn FrameSink>,
+        event_sink: Arc<dyn EventSink>,
     ) -> AppResult<SpawnResult> {
         let mut guard = self.sessions.lock();
         // Find the live session for this pane (there can only be one — `spawn`
@@ -1078,6 +1130,9 @@ impl TerminalManager {
         };
         session.token = new_token.clone();
         *session.chan.lock() = frame_sink;
+        // Swap the event sink alongside the frame sink so a reconnected bridge's
+        // socket gets this PTY's events, not the dead pre-reconnect one.
+        *session.event_sink.lock() = event_sink;
         session.visible.store(true, Ordering::Release);
         let update = {
             let mut t = session.term.lock();
@@ -1797,9 +1852,9 @@ mod tests {
     #[test]
     fn proxy_routes_title_and_clipboard_to_sink_but_pty_write_to_input() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn EventSink> = Arc::new(RecordingEventSink {
+        let sink: SharedEventSink = Arc::new(Mutex::new(Arc::new(RecordingEventSink {
             events: events.clone(),
-        });
+        })));
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let proxy = Proxy {
             tx,
@@ -1833,6 +1888,61 @@ mod tests {
         }
         // The PtyWrite landed on the input channel as raw bytes.
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[0n".to_vec());
+    }
+
+    #[test]
+    fn reattach_swaps_event_sink_so_events_follow_the_new_bridge() {
+        // The bug this guards: a daemon PTY's events kept targeting the spawn-time
+        // sink (a dead socket after a remote reconnect) even though its frames
+        // followed the reattach. The fix swaps the EVENT sink through the shared
+        // handle alongside the frame sink — so a subsequently-emitted event goes
+        // to the reattach sink (B), not the spawn sink (A). We drive the swap
+        // mechanism the production emit sites use (`emit_event` reads the CURRENT
+        // sink; `attach`/`reattach` replace it via `*handle.lock() = …`), which is
+        // exactly the operation reattach performs, without needing a live PTY.
+        let a_events = Arc::new(Mutex::new(Vec::new()));
+        let b_events = Arc::new(Mutex::new(Vec::new()));
+        let sink_a: Arc<dyn EventSink> = Arc::new(RecordingEventSink {
+            events: a_events.clone(),
+        });
+        let sink_b: Arc<dyn EventSink> = Arc::new(RecordingEventSink {
+            events: b_events.clone(),
+        });
+
+        // Shared handle initialised from the spawn-time sink (A), as `spawn` does.
+        let shared: SharedEventSink = Arc::new(Mutex::new(sink_a));
+        // An event emitted now reaches A — the live bridge at spawn time.
+        emit_event(
+            &shared,
+            TermEvent::Title {
+                id: "pane-9".into(),
+                title: "before".into(),
+            },
+        );
+
+        // Reattach: swap in the new bridge's sink (B), exactly as `attach`/
+        // `reattach` do (`*session.event_sink.lock() = event_sink`).
+        *shared.lock() = sink_b;
+
+        // A subsequently-emitted event now goes to B, not A.
+        emit_event(
+            &shared,
+            TermEvent::Attention {
+                id: "pane-9".into(),
+            },
+        );
+
+        assert_eq!(a_events.lock().len(), 1, "A got only the pre-swap event");
+        assert!(
+            matches!(&a_events.lock()[0], TermEvent::Title { title, .. } if title == "before"),
+            "A should hold the pre-swap Title"
+        );
+        let b = b_events.lock();
+        assert_eq!(b.len(), 1, "B got exactly the post-swap event");
+        assert!(
+            matches!(&b[0], TermEvent::Attention { id } if id == "pane-9"),
+            "post-swap event must reach the reattach sink B, not the dead A"
+        );
     }
 
     /// Minimal labeller so a panic message can name the unexpected variant
