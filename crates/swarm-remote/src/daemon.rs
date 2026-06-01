@@ -25,8 +25,9 @@ use swarm_core::rpc::{
     encode_frame, FrameDecoder, FrameKind, Hello, PtyFramePayload, Request, Response,
 };
 use swarm_core::terminal::{
-    EventSink, FrameSink, SpawnOpts, SpawnResult, TermEvent, TerminalManager,
+    is_allowed_command, EventSink, FrameSink, SpawnOpts, SpawnResult, TermEvent, TerminalManager,
 };
+use swarm_core::watcher::{WatchSink, WatcherManager};
 
 use crate::serve::HELPER_VERSION;
 
@@ -121,6 +122,46 @@ impl EventSink for SocketEventSink {
     }
 }
 
+/// A [`WatchSink`] that relays filesystem-watcher events to the bridge as the
+/// SAME JSON `Event` frames [`SocketEventSink`] uses, so the client's `on_event`
+/// callback can re-emit them as the existing `fs:changed` / `pane:notify` Tauri
+/// events. The sink targets one connection's socket: events reach whichever
+/// bridge issued the watch (or re-issued it after a reconnect).
+struct SocketWatchSink {
+    out: Arc<Mutex<UnixStream>>,
+}
+
+impl SocketWatchSink {
+    fn send(&self, value: serde_json::Value) {
+        if let Ok(payload) = serde_json::to_vec(&value) {
+            let frame = encode_frame(FrameKind::Event, &payload);
+            let _ = self
+                .out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_all(&frame);
+        }
+    }
+}
+
+impl WatchSink for SocketWatchSink {
+    fn pane_notify(&self, pane_id: &str, body: &str) {
+        self.send(serde_json::json!({
+            "type": "pane_notify",
+            "paneId": pane_id,
+            "body": body,
+        }));
+    }
+
+    fn fs_changed(&self, workspace_id: &str, git_meta: bool) {
+        self.send(serde_json::json!({
+            "type": "fs_changed",
+            "workspaceId": workspace_id,
+            "gitMeta": git_meta,
+        }));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Daemon
 // ---------------------------------------------------------------------------
@@ -147,14 +188,20 @@ pub fn run_daemon() -> io::Result<()> {
     // One TerminalManager shared by every bridge connection — this is what makes
     // PTYs outlive any single connection.
     let manager = TerminalManager::default();
+    // One WatcherManager likewise shared, so worktree/event watches survive a
+    // bridge drop. The watcher entries persist; only their SINK (which targets a
+    // connection's socket) is per-connection. A fresh bridge re-issues
+    // `watch_worktree`, which replaces the entry (and its now-dead sink).
+    let watcher = WatcherManager::default();
     let ids = Arc::new(AtomicU64::new(1));
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let manager = manager.clone();
+        let watcher = watcher.clone();
         let ids = ids.clone();
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, manager, ids);
+            let _ = handle_connection(stream, manager, watcher, ids);
         });
     }
     Ok(())
@@ -171,6 +218,7 @@ fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
 fn handle_connection(
     stream: UnixStream,
     manager: TerminalManager,
+    watcher: WatcherManager,
     ids: Arc<AtomicU64>,
 ) -> io::Result<()> {
     let read_half = stream.try_clone()?;
@@ -178,7 +226,7 @@ fn handle_connection(
     // (pty_id, token) for every PTY this connection owns a sink for.
     let owned: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let result = session_loop(read_half, &out, &manager, &ids, &owned);
+    let result = session_loop(read_half, &out, &manager, &watcher, &ids, &owned);
 
     // Bridge gone (clean EOF or error). The PTYs MUST stay live in the shared
     // manager — that is the whole point — but two things have to happen or the
@@ -203,6 +251,7 @@ fn session_loop(
     mut reader: UnixStream,
     out: &Arc<Mutex<UnixStream>>,
     manager: &TerminalManager,
+    watcher: &WatcherManager,
     ids: &Arc<AtomicU64>,
     owned: &Arc<Mutex<Vec<(String, String)>>>,
 ) -> io::Result<()> {
@@ -221,7 +270,7 @@ fn session_loop(
                         handshaken = true;
                     } else {
                         let req: Request = serde_json::from_slice(&payload).map_err(io_err)?;
-                        let resp = dispatch(&req, manager, ids, out, owned);
+                        let resp = dispatch(&req, manager, watcher, ids, out, owned);
                         write_control(out, &serde_json::to_vec(&resp)?)?;
                     }
                 }
@@ -249,6 +298,7 @@ fn write_control(out: &Arc<Mutex<UnixStream>>, payload: &[u8]) -> io::Result<()>
 fn dispatch(
     req: &Request,
     manager: &TerminalManager,
+    watcher: &WatcherManager,
     ids: &Arc<AtomicU64>,
     out: &Arc<Mutex<UnixStream>>,
     owned: &Arc<Mutex<Vec<(String, String)>>>,
@@ -261,6 +311,14 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
+            // Defense-in-depth: the SSH auth is the outer boundary, but the daemon
+            // must not spawn an arbitrary binary a subverted bridge names. Mirror
+            // the local `lib.rs` pty_spawn gate — only the login shell or a
+            // registered agent passes.
+            let command = str_field(p, "command", "bash");
+            if !is_allowed_command(&command) {
+                return Response::err(req.id, format!("command not allowed: {command}"));
+            }
             // The desktop sends the allowlisted agent env ([[k,v],…]); pass it
             // through (terminal::spawn re-filters it via ENV_ALLOW, same as local)
             // and ensure SWARM_PANE_ID is present so live_panes()/reattach() work.
@@ -284,7 +342,7 @@ fn dispatch(
             }
             let opts = SpawnOpts {
                 cwd: str_field(p, "cwd", "."),
-                command: str_field(p, "command", "bash"),
+                command,
                 args: p
                     .get("args")
                     .and_then(|v| v.as_array())
@@ -363,6 +421,38 @@ fn dispatch(
             let id = str_field(&req.params, "id", "");
             let token = str_field(&req.params, "token", "");
             match manager.kill(&id, &token) {
+                Ok(()) => Response::ok(req.id, serde_json::Value::Null),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "watch_worktree" => {
+            let workspace_id = str_field(&req.params, "workspaceId", "");
+            let path = str_field(&req.params, "path", "");
+            let sink = Arc::new(SocketWatchSink { out: out.clone() });
+            // `watch_worktree` replaces any prior entry for this id (and its dead
+            // sink) — exactly what a reconnect's re-issue needs.
+            match watcher.watch_worktree(sink, workspace_id, path) {
+                Ok(()) => Response::ok(req.id, serde_json::Value::Null),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "unwatch_worktree" => {
+            let workspace_id = str_field(&req.params, "workspaceId", "");
+            watcher.unwatch_worktree(&workspace_id);
+            Response::ok(req.id, serde_json::Value::Null)
+        }
+        "start_events" => {
+            // Default to the server's own `~/.swarm/events` so a remote agent's
+            // pane:notify reaches the attached bridge.
+            let dir = match req.params.get("dir").and_then(|v| v.as_str()) {
+                Some(d) if !d.is_empty() => PathBuf::from(d),
+                _ => match dirs_home() {
+                    Ok(h) => h.join(".swarm").join("events"),
+                    Err(e) => return Response::err(req.id, e.to_string()),
+                },
+            };
+            let sink = Arc::new(SocketWatchSink { out: out.clone() });
+            match watcher.start_events(sink, dir) {
                 Ok(()) => Response::ok(req.id, serde_json::Value::Null),
                 Err(e) => Response::err(req.id, e.to_string()),
             }
@@ -664,6 +754,19 @@ mod tests {
             daemon_socket_path().unwrap(),
             PathBuf::from("/home/tester/.swarm-remote/run/daemon.sock")
         );
+    }
+
+    #[test]
+    fn pty_spawn_gate_rejects_non_allowlisted_commands() {
+        // The daemon's pty_spawn gate is `is_allowed_command` — mirror the local
+        // lib.rs gate. A bare shell passes; an arbitrary binary the bridge might
+        // name (curl, an absolute path outside the registry) is refused before any
+        // PTY is spawned. The dispatch itself is awkward to unit-test (it needs a
+        // live socket/manager), so assert the decision the gate makes here.
+        assert!(is_allowed_command("bash"));
+        assert!(!is_allowed_command("curl"));
+        assert!(!is_allowed_command("/usr/bin/curl"));
+        assert!(!is_allowed_command(""));
     }
 
     #[test]

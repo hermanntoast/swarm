@@ -233,4 +233,12 @@ export const api = {
   // serialized result — the caller casts to the matching git shape.
   remoteGit: (host: string, method: string, params: Record<string, unknown>): Promise<unknown> =>
     invoke<unknown>("remote_git", { host, method, params }),
+  // Start (or replace) a remote worktree watcher. The daemon streams fs changes
+  // back over the connection, which Rust re-emits as the SAME `fs:changed` Tauri
+  // event a local watch fires — so the frontend handler refreshes remote git
+  // status live, unchanged. Mirrors `watchWorktree` for a connected host.
+  remoteWatchWorktree: (host: string, workspaceId: string, path: string) =>
+    invoke<void>("remote_watch_worktree", { host, workspaceId, path }),
+  remoteUnwatchWorktree: (host: string, workspaceId: string) =>
+    invoke<void>("remote_unwatch_worktree", { host, workspaceId }),
 };

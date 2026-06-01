@@ -803,10 +803,14 @@ export const useStore = create<State>((set, get) => {
           set({ workspaces, panes, activeWorkspaceId });
           for (const w of workspaces) {
             if (w.repo.missing) continue; // nothing to watch/refresh on a dead path
-            // refreshStatus self-routes by location (local IPC vs remote daemon);
-            // watchWorktree (file-watching) and loadPrs (GitHub) are local-only.
+            // refreshStatus self-routes by location (local IPC vs remote daemon).
+            // File-watching routes too: local → `watchWorktree`, remote → the
+            // daemon over `remoteWatchWorktree` (its fs events re-emit as the same
+            // `fs:changed`). loadPrs (GitHub) stays local-only.
             const isLocal = w.repo.location.kind === "local";
             if (isLocal) api.watchWorktree(w.id, w.repo.path).catch(() => {});
+            else if (w.repo.location.kind === "remote")
+              api.remoteWatchWorktree(w.repo.location.host, w.id, w.repo.path).catch(() => {});
             get().refreshStatus(w.id);
             if (gh && isLocal && w.repo.isRepo) {
               ghLoginOnce().then((l) => patch(w.id, { ghLogin: l }));
@@ -922,9 +926,11 @@ export const useStore = create<State>((set, get) => {
         };
         set((s) => ({ workspaces: [...s.workspaces, ws], activeWorkspaceId: id }));
         get().addPane(undefined, id);
-        // Remote git status routes to the daemon (refreshStatus → makeGitApi).
-        // watchWorktree (file-watching) and loadPrs (GitHub) are local-only for
-        // now — later milestones — so they're not wired here.
+        // Remote git status routes to the daemon (refreshStatus → makeGitApi), and
+        // so does file-watching: the daemon watches the remote worktree and streams
+        // fs events back, which Rust re-emits as `fs:changed`. loadPrs (GitHub)
+        // stays local-only.
+        api.remoteWatchWorktree(h, id, p).catch(() => {});
         if (repo.isRepo) await get().refreshStatus(id);
       } catch (e: any) {
         set({ error: e?.message ?? String(e) });
@@ -964,7 +970,12 @@ export const useStore = create<State>((set, get) => {
     },
 
     closeWorkspace(id) {
-      api.unwatchWorktree(id).catch(() => {});
+      // Stop the file-watcher on the matching surface: local → `unwatchWorktree`,
+      // remote → the daemon over `remoteUnwatchWorktree` (mirrors the watch start).
+      const closing = get().workspaces.find((w) => w.id === id);
+      const loc = closing?.repo.location;
+      if (loc?.kind === "remote") api.remoteUnwatchWorktree(loc.host, id).catch(() => {});
+      else api.unwatchWorktree(id).catch(() => {});
       // Kill the workspace's PTYs explicitly — their components unmount without
       // killing, so closing the workspace is where they're reaped.
       for (const p of get().panes) {

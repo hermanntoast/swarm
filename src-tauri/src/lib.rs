@@ -1118,6 +1118,37 @@ async fn remote_git(
         .map_err(|e| error::AppError::Other(e.to_string()))?
 }
 
+/// Start (or replace) a remote worktree watcher for `host`/`workspaceId`. The
+/// daemon streams `fs_changed` events back over the connection, which the
+/// `RemoteManager`'s `on_event` re-emits as the `fs:changed` Tauri event — so the
+/// existing frontend handler refreshes remote git status live. The RPC is quick
+/// but blocks on the network, hence the blocking pool.
+#[tauri::command]
+async fn remote_watch_worktree(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    workspace_id: String,
+    path: String,
+) -> AppResult<()> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.watch_worktree(&host, &workspace_id, &path))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
+/// Stop the remote worktree watcher for `host`/`workspaceId` (no-op if absent).
+#[tauri::command]
+async fn remote_unwatch_worktree(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    workspace_id: String,
+) -> AppResult<()> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.unwatch_worktree(&host, &workspace_id))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
 /// Register a remote SSH host as trusted, gated on a native confirmation dialog.
 /// This is the SSH analogue of `pick_workspace`: the renderer can send any host
 /// string, but it stays inert until the user clicks through the OS dialog here —
@@ -1527,6 +1558,8 @@ pub fn run() {
             remote_disconnect,
             remote_context,
             remote_git,
+            remote_watch_worktree,
+            remote_unwatch_worktree,
             register_remote_host,
             list_remote_hosts,
             remove_remote_host,

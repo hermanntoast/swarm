@@ -419,6 +419,30 @@ impl<W: Write + Send + 'static> RpcClient<W> {
         self.call("pty_kill", serde_json::json!({ "id": id, "token": token }))
     }
 
+    /// Start (or replace) a worktree watcher on the remote daemon. The daemon
+    /// installs a sink targeting THIS connection's transport, so the debounced
+    /// `fs_changed` events reach this bridge's `on_event` callback.
+    pub fn watch_worktree(&self, workspace_id: &str, path: &str) -> io::Result<Response> {
+        self.call(
+            "watch_worktree",
+            serde_json::json!({ "workspaceId": workspace_id, "path": path }),
+        )
+    }
+
+    /// Stop the remote daemon's worktree watcher for `workspace_id`.
+    pub fn unwatch_worktree(&self, workspace_id: &str) -> io::Result<Response> {
+        self.call(
+            "unwatch_worktree",
+            serde_json::json!({ "workspaceId": workspace_id }),
+        )
+    }
+
+    /// Start the remote daemon's agent-events watcher (default `~/.swarm/events`
+    /// on the server), streaming `pane_notify` events to this connection.
+    pub fn start_events(&self) -> io::Result<Response> {
+        self.call("start_events", serde_json::json!({}))
+    }
+
     /// Fetch the remote's SERVER-side launch paths (helper binary, events dir,
     /// codex home). An `err` response or a malformed payload maps to an
     /// `io::Error`.

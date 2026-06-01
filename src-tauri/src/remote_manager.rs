@@ -61,7 +61,33 @@ impl RemoteManager {
             }
         };
         let on_event = move |ev: serde_json::Value| {
-            let _ = app.emit("remote:event", ev);
+            // Translate the daemon's watcher-event frames into the EXACT Tauri
+            // events the frontend already listens for, so remote file-watching is
+            // indistinguishable from local. Anything else (title/exit/notify/…)
+            // keeps flowing through `remote:event` as before.
+            match ev.get("type").and_then(|t| t.as_str()) {
+                Some("fs_changed") => {
+                    let _ = app.emit(
+                        "fs:changed",
+                        serde_json::json!({
+                            "workspaceId": ev.get("workspaceId"),
+                            "gitMeta": ev.get("gitMeta"),
+                        }),
+                    );
+                }
+                Some("pane_notify") => {
+                    let _ = app.emit(
+                        "pane:notify",
+                        serde_json::json!({
+                            "paneId": ev.get("paneId"),
+                            "body": ev.get("body"),
+                        }),
+                    );
+                }
+                _ => {
+                    let _ = app.emit("remote:event", ev);
+                }
+            }
         };
 
         let conn = RemoteConnection::open(&remote_host, &ssh_dir, &helper, on_pty_frame, on_event)
@@ -173,6 +199,29 @@ impl RemoteManager {
         }
         resp.ok
             .ok_or_else(|| AppError::Other(format!("remote git {method} returned no result")))
+    }
+
+    /// Start (or replace) a remote worktree watcher. The daemon streams debounced
+    /// `fs_changed` events back over this connection; `connect`'s `on_event`
+    /// re-emits them as the `fs:changed` Tauri event. The Arc is cloned out of the
+    /// lock first so the RPC never holds the manager mutex.
+    pub fn watch_worktree(&self, host: &str, workspace_id: &str, path: &str) -> AppResult<()> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .watch_worktree(workspace_id, path)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        check_ok(resp)
+    }
+
+    /// Stop the remote worktree watcher for `workspace_id`.
+    pub fn unwatch_worktree(&self, host: &str, workspace_id: &str) -> AppResult<()> {
+        let conn = self.conn(host)?;
+        let resp = conn
+            .client()
+            .unwatch_worktree(workspace_id)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        check_ok(resp)
     }
 
     /// Tear down the connection to `host` (no-op if not connected). The remote
