@@ -261,6 +261,27 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
+            // The desktop sends the allowlisted agent env ([[k,v],…]); pass it
+            // through (terminal::spawn re-filters it via ENV_ALLOW, same as local)
+            // and ensure SWARM_PANE_ID is present so live_panes()/reattach() work.
+            let mut env: Vec<(String, String)> = p
+                .get("env")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| {
+                            let pair = e.as_array()?;
+                            Some((
+                                pair.first()?.as_str()?.to_string(),
+                                pair.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !env.iter().any(|(k, _)| k == "SWARM_PANE_ID") {
+                env.push(("SWARM_PANE_ID".to_string(), pane_id.clone()));
+            }
             let opts = SpawnOpts {
                 cwd: str_field(p, "cwd", "."),
                 command: str_field(p, "command", "bash"),
@@ -273,8 +294,7 @@ fn dispatch(
                             .collect()
                     })
                     .unwrap_or_default(),
-                // Stamp the pane id so live_panes()/reattach() can find it again.
-                env: vec![("SWARM_PANE_ID".to_string(), pane_id.clone())],
+                env,
                 cols: u16_field(p, "cols", 80),
                 rows: u16_field(p, "rows", 24),
             };

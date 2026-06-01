@@ -1035,6 +1035,7 @@ async fn remote_pty_spawn(
             &opts.cwd,
             &opts.command,
             opts.args,
+            &opts.env,
             opts.cols,
             opts.rows,
         )

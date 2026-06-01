@@ -101,6 +101,7 @@ impl RemoteManager {
         cwd: &str,
         command: &str,
         args: Vec<String>,
+        env: &[(String, String)],
         cols: u16,
         rows: u16,
     ) -> AppResult<SpawnResult> {
@@ -108,7 +109,7 @@ impl RemoteManager {
         self.routes.lock().insert(pane_id.to_string(), chan);
         let resp = conn
             .client()
-            .pty_spawn(pane_id, cwd, command, args, cols, rows)
+            .pty_spawn(pane_id, cwd, command, args, env, cols, rows)
             .map_err(|e| AppError::Other(e.to_string()))?;
         parse_spawn(resp)
     }

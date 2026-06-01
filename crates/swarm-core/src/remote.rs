@@ -359,12 +359,14 @@ impl<W: Write + Send + 'static> RpcClient<W> {
 
     /// Spawn a PTY on the remote. `command`/`args` run under the remote login
     /// shell; the server stamps `pane_id` so it can be re-attached later.
+    #[allow(clippy::too_many_arguments)]
     pub fn pty_spawn(
         &self,
         pane_id: &str,
         cwd: &str,
         command: &str,
         args: Vec<String>,
+        env: &[(String, String)],
         cols: u16,
         rows: u16,
     ) -> io::Result<Response> {
@@ -375,6 +377,10 @@ impl<W: Write + Send + 'static> RpcClient<W> {
                 "cwd": cwd,
                 "command": command,
                 "args": args,
+                // The allowlisted agent env (SWARM_EVENT_FILE/CODEX_HOME/…) the
+                // desktop computes for this pane. The daemon filters it through
+                // the same ENV_ALLOW the local spawn does.
+                "env": env,
                 "cols": cols,
                 "rows": rows,
             }),
@@ -689,6 +695,7 @@ mod tests {
                 ".",
                 "bash",
                 vec!["-c".into(), "echo hello-remote; sleep 2".into()],
+                &[],
                 80,
                 24,
             )
@@ -986,7 +993,7 @@ mod tests {
         assert_eq!(client.peer_helper_version(), "mock");
 
         let resp = client
-            .pty_spawn("pane-1", ".", "bash", vec![], 80, 24)
+            .pty_spawn("pane-1", ".", "bash", vec![], &[], 80, 24)
             .expect("call");
         assert!(resp.err.is_none());
         assert_eq!(resp.ok.as_ref().unwrap()["id"], "pty-1");
