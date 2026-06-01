@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { create } from "zustand";
 import { api } from "./lib/ipc";
+import { makeGitApi } from "./lib/git";
 import {
   type Dir,
   type Layout,
@@ -19,6 +20,7 @@ import type {
   AgentDef,
   DiffStatsInfo,
   FileChange,
+  Location,
   PrSummary,
   PtyHandle,
   RemoteContext,
@@ -409,7 +411,9 @@ export const useStore = create<State>((set, get) => {
       await fn(ws);
       await get().refreshStatus(ws.id);
       if (opts.movedHead) {
-        const info = await api.repoInfo(ws.repo.path).catch(() => null);
+        const info = await makeGitApi(ws.repo.location)
+          .repoInfo(ws.repo.path)
+          .catch(() => null);
         if (info) patch(ws.id, { repo: info });
         set((s) => ({ gitNonce: s.gitNonce + 1 }));
       }
@@ -799,9 +803,12 @@ export const useStore = create<State>((set, get) => {
           set({ workspaces, panes, activeWorkspaceId });
           for (const w of workspaces) {
             if (w.repo.missing) continue; // nothing to watch/refresh on a dead path
-            api.watchWorktree(w.id, w.repo.path).catch(() => {});
+            // refreshStatus self-routes by location (local IPC vs remote daemon);
+            // watchWorktree (file-watching) and loadPrs (GitHub) are local-only.
+            const isLocal = w.repo.location.kind === "local";
+            if (isLocal) api.watchWorktree(w.id, w.repo.path).catch(() => {});
             get().refreshStatus(w.id);
-            if (gh && w.repo.isRepo) {
+            if (gh && isLocal && w.repo.isRepo) {
               ghLoginOnce().then((l) => patch(w.id, { ghLogin: l }));
               get().loadPrs(w.id);
             }
@@ -878,17 +885,27 @@ export const useStore = create<State>((set, get) => {
         // fall back to the host so the rail square reads as the machine.
         const base = p.split("/").filter(Boolean).pop();
         const name = base && base !== "~" ? base : h;
-        // Git over the remote transport is a later milestone — keep SCM empty:
-        // not a repo, no branch, no origin. The location is what makes the
-        // pane's PTYs drive the remote daemon (see makePtyApi in Terminal.tsx).
-        const repo: RepoInfo = {
+        const location: Location = { kind: "remote", host: h, path: p };
+        // Ask the daemon for the REAL repo info over the remote transport, so the
+        // SCM panel reflects the server-side repo (branch/origin/isRepo). If the
+        // path isn't a git repo — or the call fails — fall back to a minimal
+        // non-repo RepoInfo so the workspace still opens (panes drive the daemon
+        // via the location regardless; see makePtyApi in Terminal.tsx).
+        const fallback: RepoInfo = {
           path: p,
           name,
           headBranch: null,
-          location: { kind: "remote", host: h, path: p },
+          location,
           isRepo: false,
           originUrl: null,
         };
+        const fetched = await makeGitApi(location)
+          .repoInfo(p)
+          .catch(() => null);
+        // The daemon's repo_info carries its own path/name/origin; keep our
+        // remote `location` (the wire shape defaults it to local — see
+        // withLocation) and the path basename name for the rail square.
+        const repo: RepoInfo = fetched ? { ...fetched, path: p, name, location } : fallback;
         const id = uid("ws");
         const ws: Workspace = {
           id,
@@ -904,9 +921,11 @@ export const useStore = create<State>((set, get) => {
           ghLogin: null,
         };
         set((s) => ({ workspaces: [...s.workspaces, ws], activeWorkspaceId: id }));
-        // No watchWorktree / refreshStatus / loadPrs — those are local-git-only
-        // for now (guarded by `repo.location.kind === "local"` / `isRepo`).
         get().addPane(undefined, id);
+        // Remote git status routes to the daemon (refreshStatus → makeGitApi).
+        // watchWorktree (file-watching) and loadPrs (GitHub) are local-only for
+        // now — later milestones — so they're not wired here.
+        if (repo.isRepo) await get().refreshStatus(id);
       } catch (e: any) {
         set({ error: e?.message ?? String(e) });
       } finally {
@@ -1005,7 +1024,7 @@ export const useStore = create<State>((set, get) => {
     async refreshStatus(wsId) {
       const ws = wsId ? get().workspaces.find((w) => w.id === wsId) : active();
       if (!ws || !ws.repo.isRepo) return; // a plain folder has no git status to read
-      const { changes, stats } = await api.statusAndStats(ws.repo.path);
+      const { changes, stats } = await makeGitApi(ws.repo.location).statusAndStats(ws.repo.path);
       patch(ws.id, { changes, diffStats: stats });
     },
 
@@ -1016,7 +1035,9 @@ export const useStore = create<State>((set, get) => {
       // previously-plain folder, switched branch (`HEAD`), added a remote
       // (`config`), or landed a commit (`refs/heads/*`). Each of those is
       // observable in the panel header, History, and PR panel.
-      const info = await api.repoInfo(ws.repo.path).catch(() => null);
+      const info = await makeGitApi(ws.repo.location)
+        .repoInfo(ws.repo.path)
+        .catch(() => null);
       if (!info) return;
       const prev = ws.repo;
       patch(ws.id, { repo: info });
@@ -1206,25 +1227,25 @@ export const useStore = create<State>((set, get) => {
     async stage(path) {
       const ws = active();
       if (!ws) return;
-      await api.stage(ws.repo.path, [path]);
+      await makeGitApi(ws.repo.location).stage(ws.repo.path, [path]);
       await get().refreshStatus(ws.id);
     },
     async unstage(path) {
       const ws = active();
       if (!ws) return;
-      await api.unstage(ws.repo.path, [path]);
+      await makeGitApi(ws.repo.location).unstage(ws.repo.path, [path]);
       await get().refreshStatus(ws.id);
     },
     async stageAll() {
       const ws = active();
       if (!ws) return;
-      await api.stageAll(ws.repo.path);
+      await makeGitApi(ws.repo.location).stageAll(ws.repo.path);
       await get().refreshStatus(ws.id);
     },
     async unstageAll() {
       const ws = active();
       if (!ws) return;
-      await api.unstageAll(ws.repo.path);
+      await makeGitApi(ws.repo.location).unstageAll(ws.repo.path);
       await get().refreshStatus(ws.id);
     },
     async commit() {
@@ -1233,8 +1254,9 @@ export const useStore = create<State>((set, get) => {
       if (!ws || !msg) return;
       set({ busy: true, error: null });
       try {
-        if (!ws.changes.some((c) => c.staged)) await api.stageAll(ws.repo.path);
-        await api.commit(ws.repo.path, msg);
+        const git = makeGitApi(ws.repo.location);
+        if (!ws.changes.some((c) => c.staged)) await git.stageAll(ws.repo.path);
+        await git.commit(ws.repo.path, msg);
         patch(ws.id, { commitMsg: "" });
         await get().refreshStatus(ws.id);
       } catch (e: any) {
@@ -1246,23 +1268,38 @@ export const useStore = create<State>((set, get) => {
 
     async discardFiles(paths) {
       if (!paths.length) return;
-      await gitMutate((ws) => api.discard(ws.repo.path, paths));
+      await gitMutate((ws) => makeGitApi(ws.repo.location).discard(ws.repo.path, paths));
     },
     async checkoutRef(name) {
-      await gitMutate((ws) => api.checkoutRef(ws.repo.path, name), { movedHead: true });
+      await gitMutate((ws) => makeGitApi(ws.repo.location).checkoutRef(ws.repo.path, name), {
+        movedHead: true,
+      });
     },
     async createBranchAt(name, start) {
       const clean = name.trim();
       if (!clean) return;
-      await gitMutate((ws) => api.createBranch(ws.repo.path, clean, start), { movedHead: true });
+      await gitMutate(
+        (ws) => makeGitApi(ws.repo.location).createBranch(ws.repo.path, clean, start),
+        {
+          movedHead: true,
+        },
+      );
     },
     async resetTo(oid, mode) {
-      await gitMutate((ws) => api.resetTo(ws.repo.path, oid, mode), { movedHead: true });
-    },
-    async revertCommit(oid) {
-      await gitMutate((ws) => api.revertCommit(ws.repo.path, oid).then(() => {}), {
+      await gitMutate((ws) => makeGitApi(ws.repo.location).resetTo(ws.repo.path, oid, mode), {
         movedHead: true,
       });
+    },
+    async revertCommit(oid) {
+      await gitMutate(
+        (ws) =>
+          makeGitApi(ws.repo.location)
+            .revertCommit(ws.repo.path, oid)
+            .then(() => {}),
+        {
+          movedHead: true,
+        },
+      );
     },
     async prCheckout(pr) {
       await gitMutate((ws) => api.prCheckout(ws.repo.path, pr.number), { movedHead: true });

@@ -51,6 +51,7 @@ vi.mock("../lib/ipc", () => ({
     agentSessionForget: vi.fn(),
     registerRemoteHost: vi.fn(),
     remoteConnect: vi.fn(),
+    remoteGit: vi.fn(),
   },
 }));
 
@@ -177,6 +178,10 @@ beforeEach(() => {
   m.ptyReap.mockResolvedValue(undefined);
   // Default: no captured agent session (tests that exercise restore override this).
   m.agentSessionResume.mockResolvedValue(null);
+  // Default: a remote host isn't a git repo (or repo_info fails) → addRemoteWorkspace
+  // falls back to the minimal non-repo RepoInfo. Tests that exercise the
+  // repo-bearing remote path override this with a repo_info result.
+  m.remoteGit.mockRejectedValue(new Error("not connected"));
   for (const fn of [
     "stage",
     "unstage",
@@ -297,6 +302,9 @@ describe("addWorkspace", () => {
       path: "/new-project",
       name: "new-project",
       headBranch: "main",
+      // The real api.initRepo defaults location to local (ipc.ts withLocation);
+      // the mock bypasses that wrapper, so set it so refreshStatus can route.
+      location: { kind: "local" },
       isRepo: true,
       originUrl: null,
     });
@@ -356,6 +364,8 @@ describe("addRemoteWorkspace", () => {
     expect(ws.repo.location).toEqual({ kind: "remote", host: "build-box", path: "/srv/app" });
     expect(ws.repo.path).toBe("/srv/app");
     expect(ws.repo.name).toBe("app"); // basename of the path
+    // repo_info over the remote transport rejects here (default mock) → the
+    // minimal non-repo RepoInfo fallback.
     expect(ws.repo.isRepo).toBe(false);
     expect(ws.repo.headBranch).toBeNull();
     expect(ws.repo.originUrl).toBeNull();
@@ -457,6 +467,84 @@ describe("addRemoteWorkspace", () => {
     const pane = s().panes.find((p) => p.agentId === "codex")!;
     const ch = pane.env.find(([k]) => k === "CODEX_HOME");
     expect(ch?.[1]).toBe("/root/.swarm/codex-home");
+  });
+
+  it("fetches the REAL remote repo info and creates a git-backed workspace", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce(undefined);
+    // repo_info over the remote transport reports a real repo. The daemon
+    // serializes the same RepoInfo shape the local command does.
+    m.remoteGit.mockImplementation((_host: string, method: string) => {
+      if (method === "repo_info") {
+        return Promise.resolve({
+          isRepo: true,
+          headBranch: "master",
+          name: "testrepo",
+          path: "/srv/app",
+          originUrl: null,
+          location: { kind: "remote", host: "build-box", path: "/srv/app" },
+        });
+      }
+      if (method === "status_and_stats") {
+        return Promise.resolve({
+          changes: [],
+          stats: { filesChanged: 0, insertions: 0, deletions: 0 },
+        });
+      }
+      return Promise.reject(new Error(`unexpected method ${method}`));
+    });
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    const ws = s().workspaces[0];
+    expect(ws.repo.isRepo).toBe(true);
+    expect(ws.repo.headBranch).toBe("master");
+    // The location stays remote (not the wire default of local) and the path
+    // basename name is kept for the rail square.
+    expect(ws.repo.location).toEqual({ kind: "remote", host: "build-box", path: "/srv/app" });
+    expect(ws.repo.path).toBe("/srv/app");
+    // repo_info routed to the daemon with the {path} param shape.
+    expect(m.remoteGit).toHaveBeenCalledWith("build-box", "repo_info", { path: "/srv/app" });
+    // A git-backed remote workspace loads status (routed remote), never local.
+    expect(m.remoteGit).toHaveBeenCalledWith("build-box", "status_and_stats", {
+      worktreePath: "/srv/app",
+    });
+    expect(m.statusAndStats).not.toHaveBeenCalled();
+  });
+
+  it("routes refreshStatus to the remote daemon for a remote workspace", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce(undefined);
+    m.remoteGit.mockImplementation((_host: string, method: string) => {
+      if (method === "repo_info") {
+        return Promise.resolve({
+          isRepo: true,
+          headBranch: "master",
+          name: "testrepo",
+          path: "/srv/app",
+          originUrl: null,
+          location: { kind: "remote", host: "build-box", path: "/srv/app" },
+        });
+      }
+      return Promise.resolve({
+        changes: [
+          { path: "a.txt", oldPath: null, status: "modified", staged: false, unstaged: true },
+        ],
+        stats: { filesChanged: 1, insertions: 3, deletions: 0 },
+      });
+    });
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    const ws = s().workspaces[0];
+    m.remoteGit.mockClear();
+    await s().refreshStatus(ws.id);
+    expect(m.remoteGit).toHaveBeenCalledWith("build-box", "status_and_stats", {
+      worktreePath: "/srv/app",
+    });
+    expect(m.statusAndStats).not.toHaveBeenCalled();
+    expect(s().workspaces[0].changes).toHaveLength(1);
+    expect(s().workspaces[0].diffStats).toEqual({
+      filesChanged: 1,
+      insertions: 3,
+      deletions: 0,
+    });
   });
 });
 
