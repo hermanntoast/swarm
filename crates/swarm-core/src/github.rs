@@ -10,6 +10,31 @@ use std::time::{Duration, Instant};
 /// prompt slipping through) must never wedge the off-thread pool indefinitely.
 const GH_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Build the hardened `gh` [`Command`] shared by every invocation: prompt/update/
+/// colour env forced off, optional working dir, and — when a bridged token is
+/// supplied — `GH_TOKEN` set on the child's env ONLY.
+///
+/// The `token` is the local machine's `gh auth token`, forwarded for a remote
+/// helper's gh subprocess. It is written into the process env and nowhere else —
+/// never logged, never echoed in a response. `None` leaves the env untouched, so
+/// gh uses its ambient auth (the local desktop path, unchanged).
+fn build_gh_command(args: &[&str], cwd: Option<&str>, token: Option<&str>) -> Command {
+    let mut cmd = Command::new("gh");
+    cmd.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1");
+    if let Some(tok) = token {
+        // The bridged credential: scoped to this subprocess's environment only.
+        cmd.env("GH_TOKEN", tok);
+    }
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
 /// Run `gh` non-interactively and return its stdout on success, or `None` on any
 /// failure (spawn error, non-zero exit, or timeout) so every caller degrades
 /// gracefully to an empty result — exactly the prior behaviour, now bounded.
@@ -18,19 +43,15 @@ const GH_TIMEOUT: Duration = Duration::from_secs(15);
 /// off, so `gh` can never block waiting for a human; a watchdog kills it past
 /// `GH_TIMEOUT`. stdout is drained on a side thread so a large `--json` payload
 /// can't deadlock against the pipe buffer while we wait.
-fn run_gh(args: &[&str], cwd: Option<&str>) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("gh");
-    cmd.args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+///
+/// `token` (when `Some`) is forwarded as `GH_TOKEN` on the subprocess env only —
+/// the bridged-auth path for a remote helper. `None` keeps the ambient-auth
+/// behaviour the local desktop relies on.
+fn run_gh(args: &[&str], cwd: Option<&str>, token: Option<&str>) -> Option<Vec<u8>> {
+    let mut cmd = build_gh_command(args, cwd, token);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
 
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
@@ -98,6 +119,17 @@ pub struct PrDetail {
 /// and the changed-file list. Degrades to `None` if `gh` is unavailable or the
 /// number doesn't resolve (same graceful pattern as the other calls).
 pub fn pr_detail(repo_path: &str, number: u64) -> AppResult<Option<PrDetail>> {
+    pr_detail_with_token(repo_path, number, None)
+}
+
+/// [`pr_detail`] with an optional bridged `GH_TOKEN` (the local machine's gh
+/// auth, forwarded to a remote helper over the encrypted RPC channel). `None`
+/// keeps the ambient-auth behaviour.
+pub fn pr_detail_with_token(
+    repo_path: &str,
+    number: u64,
+    token: Option<&str>,
+) -> AppResult<Option<PrDetail>> {
     let num = number.to_string();
     let stdout = match run_gh(
         &[
@@ -109,6 +141,7 @@ pub fn pr_detail(repo_path: &str, number: u64) -> AppResult<Option<PrDetail>> {
             &num,
         ],
         Some(repo_path),
+        token,
     ) {
         Some(o) => o,
         None => return Ok(None),
@@ -167,6 +200,13 @@ fn rollup_status(v: &serde_json::Value) -> Option<String> {
 }
 
 pub fn pr_list(repo_path: &str) -> AppResult<Vec<PrSummary>> {
+    pr_list_with_token(repo_path, None)
+}
+
+/// [`pr_list`] with an optional bridged `GH_TOKEN` (the local machine's gh auth,
+/// forwarded to a remote helper over the encrypted RPC channel). `None` keeps
+/// the ambient-auth behaviour.
+pub fn pr_list_with_token(repo_path: &str, token: Option<&str>) -> AppResult<Vec<PrSummary>> {
     let stdout = match run_gh(
         &[
             "pr",
@@ -179,6 +219,7 @@ pub fn pr_list(repo_path: &str) -> AppResult<Vec<PrSummary>> {
             "number,title,url,state,isDraft,author,headRefName,reviewDecision,statusCheckRollup",
         ],
         Some(repo_path),
+        token,
     ) {
         Some(o) => o,
         None => return Ok(vec![]),
@@ -231,7 +272,14 @@ pub fn pr_list(repo_path: &str) -> AppResult<Vec<PrSummary>> {
 }
 
 pub fn gh_login() -> Option<String> {
-    let stdout = run_gh(&["api", "user", "-q", ".login"], None)?;
+    gh_login_with_token(None)
+}
+
+/// [`gh_login`] with an optional bridged `GH_TOKEN`. With the local token the
+/// reported login is the LOCAL user's account (the auth that actually owns the
+/// remote PR operations), which is the identity the PR panel filters "mine" by.
+pub fn gh_login_with_token(token: Option<&str>) -> Option<String> {
+    let stdout = run_gh(&["api", "user", "-q", ".login"], None, token)?;
     let s = String::from_utf8_lossy(&stdout).trim().to_string();
     if s.is_empty() {
         None
@@ -241,7 +289,7 @@ pub fn gh_login() -> Option<String> {
 }
 
 pub fn gh_available() -> bool {
-    run_gh(&["--version"], None).is_some()
+    run_gh(&["--version"], None, None).is_some()
 }
 
 /// Check out a PR's head branch locally via `gh pr checkout <n>`. Unlike the
@@ -249,15 +297,16 @@ pub fn gh_available() -> bool {
 /// so we capture stderr and surface it instead of degrading to an empty result.
 /// Bounded by the same watchdog so a hung `gh` can't wedge the pool.
 pub fn pr_checkout(repo_path: &str, number: u64) -> AppResult<()> {
+    pr_checkout_with_token(repo_path, number, None)
+}
+
+/// [`pr_checkout`] with an optional bridged `GH_TOKEN` (the local machine's gh
+/// auth, forwarded to a remote helper over the encrypted RPC channel). `None`
+/// keeps the ambient-auth behaviour.
+pub fn pr_checkout_with_token(repo_path: &str, number: u64, token: Option<&str>) -> AppResult<()> {
     let num = number.to_string();
-    let mut cmd = Command::new("gh");
-    cmd.args(["pr", "checkout", "--", &num])
-        .current_dir(repo_path)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+    let mut cmd = build_gh_command(&["pr", "checkout", "--", &num], Some(repo_path), token);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
@@ -373,5 +422,58 @@ mod tests {
     #[test]
     fn pr_detail_returns_none_when_gh_unavailable() {
         assert!(pr_detail("/nonexistent-path-xyz", 1).unwrap().is_none());
+    }
+
+    /// Collect a `Command`'s configured env overrides as `(key, value)` pairs,
+    /// skipping any explicit removals (`None` values). Lets us assert exactly
+    /// which env vars `build_gh_command` sets — including whether `GH_TOKEN` is
+    /// present — without spawning gh.
+    fn env_pairs(cmd: &Command) -> Vec<(String, String)> {
+        cmd.get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn build_gh_command_sets_args_and_hardening_env() {
+        let cmd = build_gh_command(&["pr", "list"], Some("/repo"), None);
+        // Program + args land verbatim.
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["pr", "list"]);
+        assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new("/repo")));
+        // The non-interactive hardening env is always present.
+        let env = env_pairs(&cmd);
+        assert!(env.contains(&("GIT_TERMINAL_PROMPT".into(), "0".into())));
+        assert!(env.contains(&("GH_PROMPT_DISABLED".into(), "1".into())));
+    }
+
+    #[test]
+    fn build_gh_command_includes_gh_token_only_when_supplied() {
+        // No token => no GH_TOKEN on the child env (ambient-auth, local path).
+        let without = build_gh_command(&["pr", "list"], None, None);
+        assert!(
+            !env_pairs(&without).iter().any(|(k, _)| k == "GH_TOKEN"),
+            "GH_TOKEN must be absent when no token is bridged"
+        );
+
+        // A bridged token => GH_TOKEN set to exactly that value, on the env only.
+        let with = build_gh_command(&["pr", "list"], None, Some("ghp_secret123"));
+        let token_env: Vec<_> = env_pairs(&with)
+            .into_iter()
+            .filter(|(k, _)| k == "GH_TOKEN")
+            .collect();
+        assert_eq!(
+            token_env,
+            vec![("GH_TOKEN".to_string(), "ghp_secret123".to_string())],
+            "GH_TOKEN must carry exactly the bridged token"
+        );
     }
 }

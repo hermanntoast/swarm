@@ -647,6 +647,83 @@ impl<W: Write + Send + 'static> RpcClient<W> {
             serde_json::json!({ "repoPath": path, "oid": oid }),
         )
     }
+
+    // -----------------------------------------------------------------------
+    // GitHub wrappers. Like the git wrappers these are thin and NOT feature-
+    // gated; the daemon serves the `pr_*`/`gh_*` methods in BOTH builds (gh is a
+    // subprocess, not libgit2). The optional `gh_token` is the desktop's LOCAL
+    // gh auth, forwarded over the already-encrypted RPC channel; the daemon sets
+    // it as the gh subprocess's GH_TOKEN only. In practice the desktop's
+    // RemoteManager injects the token into the generic `call`, so these are
+    // provided mainly for symmetry/testability.
+    // -----------------------------------------------------------------------
+
+    /// `pr_list(repo_path)` over the remote daemon, optionally carrying a bridged
+    /// `GH_TOKEN`.
+    pub fn pr_list(&self, repo_path: &str, gh_token: Option<&str>) -> io::Result<Response> {
+        self.call(
+            "pr_list",
+            gh_params(serde_json::json!({ "repoPath": repo_path }), gh_token),
+        )
+    }
+
+    /// `pr_detail(repo_path, number)` over the remote daemon, optionally carrying
+    /// a bridged `GH_TOKEN`.
+    pub fn pr_detail(
+        &self,
+        repo_path: &str,
+        number: u64,
+        gh_token: Option<&str>,
+    ) -> io::Result<Response> {
+        self.call(
+            "pr_detail",
+            gh_params(
+                serde_json::json!({ "repoPath": repo_path, "number": number }),
+                gh_token,
+            ),
+        )
+    }
+
+    /// `pr_checkout(repo_path, number)` over the remote daemon, optionally
+    /// carrying a bridged `GH_TOKEN`.
+    pub fn pr_checkout(
+        &self,
+        repo_path: &str,
+        number: u64,
+        gh_token: Option<&str>,
+    ) -> io::Result<Response> {
+        self.call(
+            "pr_checkout",
+            gh_params(
+                serde_json::json!({ "repoPath": repo_path, "number": number }),
+                gh_token,
+            ),
+        )
+    }
+
+    /// `gh_login()` over the remote daemon, optionally carrying a bridged
+    /// `GH_TOKEN`.
+    pub fn gh_login(&self, gh_token: Option<&str>) -> io::Result<Response> {
+        self.call("gh_login", gh_params(serde_json::json!({}), gh_token))
+    }
+
+    /// `gh_available()` over the remote daemon (no token needed — just probes the
+    /// server's gh binary).
+    pub fn gh_available(&self) -> io::Result<Response> {
+        self.call("gh_available", serde_json::json!({}))
+    }
+}
+
+/// Insert a bridged `ghToken` into a params object when present. Keeps the token
+/// out of the JSON entirely when `None`, so the daemon reads ambient auth.
+fn gh_params(mut params: serde_json::Value, gh_token: Option<&str>) -> serde_json::Value {
+    if let (Some(tok), Some(obj)) = (gh_token, params.as_object_mut()) {
+        obj.insert(
+            "ghToken".to_string(),
+            serde_json::Value::String(tok.to_string()),
+        );
+    }
+    params
 }
 
 impl<W: Write + Send + 'static> Drop for RpcClient<W> {

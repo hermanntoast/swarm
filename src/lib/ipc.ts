@@ -255,6 +255,13 @@ export const api = {
   // serialized result — the caller casts to the matching git shape.
   remoteGit: (host: string, method: string, params: Record<string, unknown>): Promise<unknown> =>
     invoke<unknown>("remote_git", { host, method, params }),
+  // Dispatch a GitHub PR method (pr_list/pr_detail/pr_checkout/gh_login/
+  // gh_available) to a connected remote host. The renderer passes NO token — the
+  // Rust side reads the LOCAL machine's gh auth and bridges it over the encrypted
+  // RPC channel, where the daemon uses it only as the server gh's GH_TOKEN. The
+  // token never reaches JS, disk, or logs; this surface is deliberately tokenless.
+  remoteGithub: (host: string, method: string, params: Record<string, unknown>): Promise<unknown> =>
+    invoke<unknown>("remote_github", { host, method, params }),
   // Start (or replace) a remote worktree watcher. The daemon streams fs changes
   // back over the connection, which Rust re-emits as the SAME `fs:changed` Tauri
   // event a local watch fires — so the frontend handler refreshes remote git

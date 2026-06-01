@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { Check, CircleDot, ExternalLink, FileText, GitPullRequest, X } from "lucide-react";
-import { api } from "../lib/ipc";
+import { makeGhApi } from "../lib/gh";
 import { openExternal } from "../lib/external";
-import type { PrDetail, PrSummary } from "../lib/types";
+import type { Location, PrDetail, PrSummary } from "../lib/types";
 
 // The markdown renderer (react-markdown + remark/rehype) is heavy and only used
 // here — split it into its own chunk, loaded the first time a PR body renders.
@@ -29,10 +29,14 @@ function reviewColor(decision: string | null) {
 
 export function PrView({
   repoPath,
+  location,
   pr,
   onClose,
 }: {
   repoPath: string;
+  // The workspace's location, so PR detail routes to the SERVER's gh (with the
+  // bridged local token) for a remote workspace, or local gh for a local one.
+  location: Location;
   pr: PrSummary;
   onClose: () => void;
 }) {
@@ -41,12 +45,12 @@ export function PrView({
   useEffect(() => {
     setDetail(null);
     setLoading(true);
-    api
+    makeGhApi(location)
       .prDetail(repoPath, pr.number)
       .then(setDetail)
       .catch(() => setDetail(null))
       .finally(() => setLoading(false));
-  }, [repoPath, pr.number]);
+  }, [repoPath, location, pr.number]);
 
   const checks = pr.checks ? `Checks ${pr.checks}` : "No checks";
   const review = pr.reviewDecision

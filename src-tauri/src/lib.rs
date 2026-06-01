@@ -1169,6 +1169,26 @@ async fn remote_git(
         .map_err(|e| error::AppError::Other(e.to_string()))?
 }
 
+/// Dispatch a GitHub PR method (`pr_list`/`pr_detail`/`pr_checkout`/`gh_login`/
+/// `gh_available`) to a connected remote host. The renderer passes NO token —
+/// `RemoteManager::github` reads the LOCAL machine's gh auth (`gh auth token`)
+/// and bridges it into the params over the encrypted RPC channel, where the
+/// daemon uses it only as the server gh subprocess's `GH_TOKEN`. The token never
+/// reaches the renderer, disk, or logs. Run on the blocking pool so the network
+/// round-trip never parks the async IPC task.
+#[tauri::command]
+async fn remote_github(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    method: String,
+    params: serde_json::Value,
+) -> AppResult<serde_json::Value> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.github(&host, &method, params))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
 /// Start (or replace) a remote worktree watcher for `host`/`workspaceId`. The
 /// daemon streams `fs_changed` events back over the connection, which the
 /// `RemoteManager`'s `on_event` re-emits as the `fs:changed` Tauri event — so the
@@ -1613,6 +1633,7 @@ pub fn run() {
             remote_disconnect,
             remote_context,
             remote_git,
+            remote_github,
             remote_watch_worktree,
             remote_unwatch_worktree,
             register_remote_host,

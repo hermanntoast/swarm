@@ -255,6 +255,46 @@ impl RemoteManager {
             .ok_or_else(|| AppError::Other(format!("remote git {method} returned no result")))
     }
 
+    /// Generic GitHub router: forward a `pr_*`/`gh_*` `method` + `params` to the
+    /// remote daemon and return its `ok` value. Like [`git`](Self::git) this keeps
+    /// every PR op behind one command, but with a crucial extra step: the local
+    /// machine's gh auth is BRIDGED to the remote so the server's `gh` runs as the
+    /// desktop user's GitHub identity even when the remote has no gh auth.
+    ///
+    /// SECURITY: the token is read fresh per call by running the LOCAL `gh auth
+    /// token` (never exposed to the renderer — the frontend calls this with NO
+    /// token), injected into `params["ghToken"]`, and sent ONLY over the
+    /// already-encrypted SSH RPC channel. It is never stored on `self`, never
+    /// written to disk, and never logged. The daemon uses it solely as the gh
+    /// subprocess's `GH_TOKEN` env. `gh_available` carries no token (it just
+    /// probes the server binary). The Arc is cloned out of the lock first, so the
+    /// blocking RPC never holds the manager mutex.
+    pub fn github(
+        &self,
+        host: &str,
+        method: &str,
+        mut params: serde_json::Value,
+    ) -> AppResult<serde_json::Value> {
+        let conn = self.conn(host)?;
+        // Bridge the local gh token into the params for the auth-bearing methods.
+        // `gh_available` needs none; everything else runs as the local identity.
+        if method != "gh_available" {
+            if let (Some(token), Some(obj)) = (local_gh_token(), params.as_object_mut()) {
+                obj.insert("ghToken".to_string(), serde_json::Value::String(token));
+            }
+        }
+        let resp = conn
+            .client()
+            .call(method, params)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        if let Some(err) = resp.err {
+            return Err(AppError::Other(err));
+        }
+        // A null `ok` is a legitimate result here (e.g. pr_detail → None, or
+        // gh_login → null), so pass it through rather than erroring on absence.
+        Ok(resp.ok.unwrap_or(serde_json::Value::Null))
+    }
+
     /// Start (or replace) a remote worktree watcher. The daemon streams debounced
     /// `fs_changed` events back over this connection; `connect`'s `on_event`
     /// re-emits them as the `fs:changed` Tauri event. The Arc is cloned out of the
@@ -302,6 +342,33 @@ impl RemoteManager {
             .get(host)
             .map(|(conn, _)| conn.clone())
             .ok_or_else(|| AppError::NotFound(format!("not connected to remote host: {host}")))
+    }
+}
+
+/// Read the LOCAL machine's gh auth token by running `gh auth token`. Returns
+/// `None` on any failure (gh missing, not authed, non-zero exit) or an empty
+/// token, so a missing local auth degrades to ambient/no-auth on the server
+/// rather than erroring.
+///
+/// SECURITY: this is the ONE place the bridged credential is read. It is read in
+/// Rust (never the renderer), kept only in a local `String` that the caller
+/// inserts into the RPC params, and dropped after the call. It is never logged,
+/// persisted, or returned to JS.
+fn local_gh_token() -> Option<String> {
+    let out = std::process::Command::new("gh")
+        .args(["auth", "token"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
     }
 }
 

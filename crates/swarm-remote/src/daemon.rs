@@ -496,6 +496,61 @@ fn dispatch(
             }
         }
         "server_context" => server_context(req.id),
+        // GitHub PR ops shell out to `gh` (no libgit2), so they are NOT gated on
+        // the `git` feature — the transport-only musl build serves them too. The
+        // optional `ghToken` is the desktop's LOCAL gh auth, bridged over the
+        // already-encrypted RPC channel and used ONLY as the gh subprocess's
+        // GH_TOKEN env. It is never written to disk, never logged, and never
+        // echoed in a Response.
+        "pr_list" => {
+            let repo_path = str_field(&req.params, "repoPath", "");
+            let token = gh_token_field(&req.params);
+            match swarm_core::github::pr_list_with_token(&repo_path, token.as_deref()) {
+                Ok(list) => match serde_json::to_value(list) {
+                    Ok(v) => Response::ok(req.id, v),
+                    Err(e) => Response::err(req.id, e.to_string()),
+                },
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "pr_detail" => {
+            let repo_path = str_field(&req.params, "repoPath", "");
+            let number = req
+                .params
+                .get("number")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let token = gh_token_field(&req.params);
+            match swarm_core::github::pr_detail_with_token(&repo_path, number, token.as_deref()) {
+                Ok(detail) => match serde_json::to_value(detail) {
+                    Ok(v) => Response::ok(req.id, v),
+                    Err(e) => Response::err(req.id, e.to_string()),
+                },
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "pr_checkout" => {
+            let repo_path = str_field(&req.params, "repoPath", "");
+            let number = req
+                .params
+                .get("number")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let token = gh_token_field(&req.params);
+            match swarm_core::github::pr_checkout_with_token(&repo_path, number, token.as_deref()) {
+                Ok(()) => Response::ok(req.id, serde_json::Value::Null),
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
+        "gh_login" => {
+            let token = gh_token_field(&req.params);
+            let login = swarm_core::github::gh_login_with_token(token.as_deref());
+            Response::ok(req.id, serde_json::json!(login))
+        }
+        "gh_available" => Response::ok(
+            req.id,
+            serde_json::json!(swarm_core::github::gh_available()),
+        ),
         _ => {
             // Git methods run on the server only when this helper was built WITH
             // the `git` feature (the full libgit2 binary). The transport-only
@@ -646,6 +701,17 @@ fn str_field(v: &serde_json::Value, key: &str, default: &str) -> String {
         .and_then(|x| x.as_str())
         .unwrap_or(default)
         .to_string()
+}
+
+/// Read the optional bridged `ghToken` param. A missing key or an empty string
+/// reads as `None` (ambient gh auth on the server, or — far more likely — no gh
+/// auth at all, in which case the github fns degrade to an empty result). The
+/// value is returned to the caller and NEVER logged here.
+fn gh_token_field(v: &serde_json::Value) -> Option<String> {
+    v.get("ghToken")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn u16_field(v: &serde_json::Value, key: &str, default: u16) -> u16 {

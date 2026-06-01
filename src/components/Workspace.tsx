@@ -220,7 +220,12 @@ export function Workspace() {
         )}
         {ws?.editor.type === "pr" && (
           <div className="animate-fade-rise absolute inset-0">
-            <PrView repoPath={ws.repo.path} pr={ws.editor.pr} onClose={showTerminal} />
+            <PrView
+              repoPath={ws.repo.path}
+              location={ws.repo.location}
+              pr={ws.editor.pr}
+              onClose={showTerminal}
+            />
           </div>
         )}
 

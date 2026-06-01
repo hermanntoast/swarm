@@ -52,6 +52,7 @@ vi.mock("../lib/ipc", () => ({
     registerRemoteHost: vi.fn(),
     remoteConnect: vi.fn(),
     remoteGit: vi.fn(),
+    remoteGithub: vi.fn(),
     remoteWatchWorktree: vi.fn(() => Promise.resolve()),
     remoteUnwatchWorktree: vi.fn(() => Promise.resolve()),
   },
@@ -184,6 +185,10 @@ beforeEach(() => {
   // falls back to the minimal non-repo RepoInfo. Tests that exercise the
   // repo-bearing remote path override this with a repo_info result.
   m.remoteGit.mockRejectedValue(new Error("not connected"));
+  // Default: a remote host has no gh / no auth → the github router rejects, which
+  // loadPrs/ghLogin swallow (the panel just shows no PRs). Tests that exercise the
+  // remote PR path override this per-method.
+  m.remoteGithub.mockRejectedValue(new Error("gh unavailable on remote"));
   for (const fn of [
     "stage",
     "unstage",
@@ -547,6 +552,77 @@ describe("addRemoteWorkspace", () => {
       insertions: 3,
       deletions: 0,
     });
+  });
+
+  it("routes a remote workspace's PR ops to remoteGithub with NO token in the JS params", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce(undefined);
+    // A git repo WITH an origin → addRemoteWorkspace now attempts a remote PR load.
+    m.remoteGit.mockImplementation((_host: string, method: string) => {
+      if (method === "repo_info") {
+        return Promise.resolve({
+          isRepo: true,
+          headBranch: "master",
+          name: "testrepo",
+          path: "/srv/app",
+          originUrl: "https://github.com/o/testrepo.git",
+          location: { kind: "remote", host: "build-box", path: "/srv/app" },
+        });
+      }
+      return Promise.resolve({
+        changes: [],
+        stats: { filesChanged: 0, insertions: 0, deletions: 0 },
+      });
+    });
+    // The remote gh router answers the PR list + login (the token is injected in
+    // RUST — the JS layer never sends one).
+    m.remoteGithub.mockImplementation((_host: string, method: string) => {
+      if (method === "pr_list") {
+        return Promise.resolve([
+          {
+            number: 9,
+            title: "Remote feat",
+            url: "u",
+            state: "OPEN",
+            isDraft: false,
+            author: "octocat",
+            headRef: "feat",
+            reviewDecision: null,
+            checks: "passing",
+          },
+        ]);
+      }
+      if (method === "gh_login") return Promise.resolve("octocat");
+      return Promise.reject(new Error(`unexpected method ${method}`));
+    });
+
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    const ws = s().workspaces[0];
+    await vi.waitFor(() => expect(s().workspaces[0].prs).toHaveLength(1));
+
+    // PRs come from the remote daemon, never the local gh IPC.
+    expect(m.prList).not.toHaveBeenCalled();
+    expect(m.ghLogin).not.toHaveBeenCalled();
+    // The list call is host-addressed and tokenless: exactly (host, "pr_list",
+    // {repoPath}) — no ghToken key anywhere in the JS params.
+    expect(m.remoteGithub).toHaveBeenCalledWith("build-box", "pr_list", { repoPath: "/srv/app" });
+    expect(m.remoteGithub).toHaveBeenCalledWith("build-box", "gh_login", {});
+    for (const call of m.remoteGithub.mock.calls) {
+      const params = call[2] as Record<string, unknown>;
+      expect(params).not.toHaveProperty("ghToken");
+      expect(JSON.stringify(params)).not.toContain("ghToken");
+    }
+    expect(ws.repo.location).toEqual({ kind: "remote", host: "build-box", path: "/srv/app" });
+
+    // prCheckout on the remote workspace also routes through remoteGithub.
+    m.remoteGithub.mockClear();
+    m.remoteGithub.mockResolvedValue(null);
+    await s().prCheckout(s().workspaces[0].prs[0]);
+    expect(m.remoteGithub).toHaveBeenCalledWith("build-box", "pr_checkout", {
+      repoPath: "/srv/app",
+      number: 9,
+    });
+    expect(m.prCheckout).not.toHaveBeenCalled();
   });
 });
 
@@ -2245,10 +2321,13 @@ describe("refreshRepoMeta (fs:changed → .git/ events)", () => {
     m.prList.mockClear();
 
     // gh repo create added origin externally; the next refreshRepoMeta sees it.
+    // The real api.repoInfo defaults location to local (ipc.ts withLocation); the
+    // mock bypasses that wrapper, so set it so loadPrs can route by location.
     m.repoInfo.mockResolvedValue({
       path: "/repo",
       name: "repo",
       headBranch: "main",
+      location: { kind: "local" },
       isRepo: true,
       originUrl: "https://github.com/me/repo.git",
     });

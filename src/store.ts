@@ -2,6 +2,7 @@
 import { create } from "zustand";
 import { api } from "./lib/ipc";
 import { makeGitApi } from "./lib/git";
+import { makeGhApi } from "./lib/gh";
 import {
   type Dir,
   type Layout,
@@ -928,10 +929,20 @@ export const useStore = create<State>((set, get) => {
         get().addPane(undefined, id);
         // Remote git status routes to the daemon (refreshStatus → makeGitApi), and
         // so does file-watching: the daemon watches the remote worktree and streams
-        // fs events back, which Rust re-emits as `fs:changed`. loadPrs (GitHub)
-        // stays local-only.
+        // fs events back, which Rust re-emits as `fs:changed`.
         api.remoteWatchWorktree(h, id, p).catch(() => {});
         if (repo.isRepo) await get().refreshStatus(id);
+        // PRs now route remotely too (the daemon's gh runs with the bridged local
+        // token). Defensive: only attempt it for a git repo with an origin, and
+        // let a non-gh remote degrade cleanly — gh_login/loadPrs each swallow
+        // failures, so the panel just shows no PRs rather than erroring.
+        if (repo.isRepo && repo.originUrl) {
+          makeGhApi(location)
+            .ghLogin()
+            .then((l) => patch(id, { ghLogin: l }))
+            .catch(() => {});
+          get().loadPrs(id);
+        }
       } catch (e: any) {
         set({ error: e?.message ?? String(e) });
       } finally {
@@ -1313,7 +1324,11 @@ export const useStore = create<State>((set, get) => {
       );
     },
     async prCheckout(pr) {
-      await gitMutate((ws) => api.prCheckout(ws.repo.path, pr.number), { movedHead: true });
+      // Routes by location: a remote workspace checks the PR out on the SERVER
+      // (its gh, with the bridged local token), a local one runs locally.
+      await gitMutate((ws) => makeGhApi(ws.repo.location).prCheckout(ws.repo.path, pr.number), {
+        movedHead: true,
+      });
     },
     async revealPath(path) {
       await api.revealPath(path).catch((e: any) => set({ error: e?.message ?? String(e) }));
@@ -1328,7 +1343,10 @@ export const useStore = create<State>((set, get) => {
         return;
       }
       try {
-        const prs = await api.prList(ws.repo.path);
+        // Routes by location: a remote workspace's PR list comes from the
+        // SERVER's gh (run with the bridged local token); a local one runs gh
+        // locally. A missing/unauthed gh on either side degrades to [].
+        const prs = await makeGhApi(ws.repo.location).prList(ws.repo.path);
         prCache.set(ws.repo.path, { ts: Date.now(), prs });
         patch(ws.id, { prs });
       } catch {
