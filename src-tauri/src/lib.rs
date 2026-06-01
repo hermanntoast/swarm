@@ -918,6 +918,22 @@ async fn remote_connect(
         .map_err(|e| error::AppError::Other(e.to_string()))?
 }
 
+/// List the immediate subdirectories of `path` on an already-connected `host`,
+/// for the "Add Remote Project" path picker. Blocks on the RPC round-trip, so it
+/// runs on the blocking pool. Requires a prior `remote_connect` (the picker
+/// connects first, then browses).
+#[tauri::command]
+async fn remote_list_dir(
+    mgr: State<'_, RemoteManager>,
+    host: String,
+    path: String,
+) -> AppResult<swarm_core::fsbrowse::DirListing> {
+    let mgr = (*mgr).clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.list_dir(&host, &path))
+        .await
+        .map_err(|e| error::AppError::Other(e.to_string()))?
+}
+
 /// Spawn a remote PTY and route its grid frames into `on_update` — the SAME
 /// channel type the local terminal renders from, so the canvas is unchanged.
 /// The pane id is read from `opts.env`'s `SWARM_PANE_ID`, exactly like the local
@@ -1565,6 +1581,7 @@ pub fn run() {
             pty_live,
             pty_reap,
             remote_connect,
+            remote_list_dir,
             remote_pty_spawn,
             remote_pty_write,
             remote_pty_resize,

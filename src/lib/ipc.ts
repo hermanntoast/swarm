@@ -13,6 +13,7 @@ import type {
   PrSummary,
   PtyHandle,
   RemoteContext,
+  RemoteDirListing,
   RepoInfo,
   ResumeCommand,
   StatusAndStats,
@@ -198,6 +199,12 @@ export const api = {
   // The cached SERVER-side launch paths for an already-connected host (errors if
   // not connected). `remoteConnect` returns the same value at connect time.
   remoteContext: (host: string) => invoke<RemoteContext>("remote_context", { host }),
+  // Browse the server's directory tree for the "Add Remote Project" path picker.
+  // Requires a prior `remoteConnect` (the modal connects first, then browses).
+  // `path` may be `~` (server home), absolute, or a subdirectory; the result's
+  // `path` is the resolved absolute location.
+  remoteListDir: (host: string, path: string) =>
+    invoke<RemoteDirListing>("remote_list_dir", { host, path }),
   // Tear down the connection (the remote daemon's PTYs survive).
   remoteDisconnect: (host: string) => invoke<void>("remote_disconnect", { host }),
   // Spawn a remote PTY whose grid frames stream into `onUpdate` — the SAME

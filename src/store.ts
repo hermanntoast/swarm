@@ -284,11 +284,17 @@ interface State {
   /// security boundary) and adopt whatever the user picks as a new workspace.
   /// No-op when the user cancels the dialog.
   addWorkspace(): Promise<void>;
-  /// Adopt a REMOTE (SSH) workspace: register + confirm the host (Rust raises
-  /// the native confirm; a cancel returns false and we abort silently), open
-  /// the connection, and create a workspace whose `repo.location` is remote.
-  /// Git/SCM is local-only for now, so the remote repo is minimal (`isRepo:
-  /// false`, no branch/origin) and the local-only watchers/PR fetch are skipped.
+  /// Register + confirm a remote SSH host (Rust raises the native confirm; a
+  /// cancel returns null and we abort silently), open the connection, and stash
+  /// its SERVER-side context under `remoteContexts[host]`. The "Add Remote
+  /// Project" modal calls this FIRST so it can browse the server's filesystem
+  /// (via `remoteListDir`) before the workspace is created. Idempotent: an
+  /// already-connected host returns its cached context without re-prompting.
+  connectRemoteHost(host: string): Promise<RemoteContext | null>;
+  /// Adopt a REMOTE (SSH) workspace at `path`. When the host is already
+  /// connected (via `connectRemoteHost`), reuses that connection and context;
+  /// otherwise registers + confirms + connects first. Creates a workspace whose
+  /// `repo.location` is remote, with repo info fetched over the daemon.
   addRemoteWorkspace(host: string, path: string): Promise<void>;
   /// Raise the native folder picker for a *missing* workspace (one whose
   /// `repo.path` no longer exists on disk) and adopt the result in-place: the
@@ -415,7 +421,12 @@ export const useStore = create<State>((set, get) => {
         const info = await makeGitApi(ws.repo.location)
           .repoInfo(ws.repo.path)
           .catch(() => null);
-        if (info) patch(ws.id, { repo: info });
+        // Preserve the workspace's path/name/location (a remote daemon returns a
+        // canonical path and no location) — re-read only the git metadata.
+        if (info)
+          patch(ws.id, {
+            repo: { ...info, path: ws.repo.path, name: ws.repo.name, location: ws.repo.location },
+          });
         set((s) => ({ gitNonce: s.gitNonce + 1 }));
       }
     } catch (e: any) {
@@ -920,6 +931,33 @@ export const useStore = create<State>((set, get) => {
       }
     },
 
+    async connectRemoteHost(host) {
+      const h = host.trim();
+      if (!h) return null;
+      // Already connected this session: reuse the cached context, no re-prompt.
+      const cached = get().remoteContexts[h];
+      if (cached) return cached;
+      set({ error: null });
+      try {
+        // Registration raises the native confirm (the SSH analogue of the
+        // workspace path guard). A false return = the user cancelled — abort
+        // silently (null), exactly like a cancelled folder picker.
+        const ok = await api.registerRemoteHost(h);
+        if (!ok) return null;
+        // Open (and bootstrap) the connection. The returned context carries the
+        // host's SERVER paths (its own binary, events dir, codex home); stash it
+        // so the path picker can browse and a later `addRemoteWorkspace` reuses
+        // it instead of re-prompting/re-connecting.
+        const ctx = await api.remoteConnect(h);
+        set((s) => ({ remoteContexts: { ...s.remoteContexts, [h]: ctx } }));
+        return ctx;
+      } catch (e: any) {
+        // null distinguishes a real failure from a connected-but-empty context.
+        set({ error: e?.message ?? String(e) });
+        return null;
+      }
+    },
+
     async addRemoteWorkspace(host, path) {
       const h = host.trim();
       const p = path.trim() || "~";
@@ -927,18 +965,13 @@ export const useStore = create<State>((set, get) => {
       set({ busy: true, error: null });
       try {
         if (!get().agents.length) set({ agents: await api.listAgents() });
-        // Registration raises the native confirm (the SSH analogue of the
-        // workspace path guard). A false return = the user cancelled — abort
-        // silently, exactly like a cancelled folder picker.
-        const ok = await api.registerRemoteHost(h);
-        if (!ok) return;
-        // Open (and bootstrap) the connection. Idempotent server-side, so a
-        // re-add of an already-connected host is a no-op. The returned context
-        // carries the host's SERVER paths (its own binary, events dir, codex
-        // home); stash it BEFORE the workspace/pane is created so `makePane` →
-        // `launchCtx` reads it and the remote panes launch against the daemon.
-        const ctx = await api.remoteConnect(h);
-        set((s) => ({ remoteContexts: { ...s.remoteContexts, [h]: ctx } }));
+        // Reuse an existing connection (the modal connects first to browse), or
+        // register + confirm + connect now. `connectRemoteHost` raises the native
+        // confirm only when the host isn't already connected, so the two-step
+        // modal flow never double-prompts. It stashes the context itself; a null
+        // return means cancelled/failed (NOT merely an empty context), so abort.
+        const ctx = await get().connectRemoteHost(h);
+        if (ctx === null) return;
         // Name from the path's basename, but the bare home (`~`) is no name —
         // fall back to the host so the rail square reads as the machine.
         const base = p.split("/").filter(Boolean).pop();
@@ -1115,7 +1148,13 @@ export const useStore = create<State>((set, get) => {
         .catch(() => null);
       if (!info) return;
       const prev = ws.repo;
-      patch(ws.id, { repo: info });
+      // Keep the workspace's own identity (path/name/location): a remote daemon
+      // returns its CANONICAL path (e.g. a trailing slash) and carries no
+      // location, so adopting the fetched values wholesale would drift the path
+      // and drop the remote location — re-read only the mutable git metadata.
+      patch(ws.id, {
+        repo: { ...info, path: prev.path, name: prev.name, location: prev.location },
+      });
       // Always bump on a `.git/` event — refs may have moved even when the
       // symbolic HEAD branch name didn't change (commit, push, pull), and the
       // history graph keys its reload off this nonce.

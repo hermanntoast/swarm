@@ -229,6 +229,21 @@ export interface RemoteContext {
   codexHome: string;
 }
 
+// One subdirectory in the remote path picker (directories only).
+export interface RemoteDirEntry {
+  name: string;
+  isRepo: boolean;
+}
+
+// The result of browsing a remote directory: the resolved absolute path, its
+// parent (for an "up" affordance; null at the filesystem root), and its
+// immediate subdirectories.
+export interface RemoteDirListing {
+  path: string;
+  parent: string | null;
+  entries: RemoteDirEntry[];
+}
+
 // A streamed terminal frame (wire v2). `full` replaces every row; `delta` patches
 // only the rows in `lines` (the ones the emulator reported as damaged).
 export interface WireUpdate {

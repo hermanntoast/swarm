@@ -48,7 +48,13 @@ export function makeGitApi(location: Location): GitApi {
     const call = <T>(method: string, params: Record<string, unknown>): Promise<T> =>
       api.remoteGit(host, method, params) as Promise<T>;
     return {
-      repoInfo: (path) => call<RepoInfo>("repo_info", { path }),
+      // The daemon's RepoInfo has no `location` (the Rust struct doesn't carry
+      // one) — attach the remote location here, exactly as `withLocation`
+      // (lib/ipc.ts) does for the local commands. Without this a `refreshRepoMeta`
+      // that replaces `repo` with the fetched info would drop the workspace's
+      // location and the next `makeGitApi(ws.repo.location)` would throw.
+      repoInfo: (path) =>
+        call<RepoInfo>("repo_info", { path }).then((info) => ({ ...info, location })),
       statusAndStats: (worktreePath) => call<StatusAndStats>("status_and_stats", { worktreePath }),
       fileDiffHunks: (worktreePath, file, staged) =>
         call<HunkBundle>("file_diff_hunks", { worktreePath, file, staged }),

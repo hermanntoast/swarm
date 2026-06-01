@@ -17,6 +17,7 @@ pub mod agent_session;
 pub mod agents;
 pub mod codex;
 pub mod error;
+pub mod fsbrowse;
 pub mod fsperm;
 #[cfg(feature = "git")]
 pub mod git;

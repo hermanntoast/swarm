@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use swarm_core::error::{AppError, AppResult};
+use swarm_core::fsbrowse::DirListing;
 use swarm_core::remote::{RemoteConnection, RemoteHost, ServerContext};
 use swarm_core::rpc::Response;
 use swarm_core::terminal::SpawnResult;
@@ -114,6 +115,16 @@ impl RemoteManager {
             .get(host)
             .map(|(_, ctx)| ctx.clone())
             .ok_or_else(|| AppError::NotFound(format!("not connected to remote host: {host}")))
+    }
+
+    /// List the immediate subdirectories of `path` on an already-connected
+    /// `host` (for the path picker). The Arc is cloned out of the lock first so
+    /// the manager mutex stays free during the RPC round-trip.
+    pub fn list_dir(&self, host: &str, path: &str) -> AppResult<DirListing> {
+        let conn = self.conn(host)?;
+        conn.client()
+            .list_dir(path)
+            .map_err(|e| AppError::Other(e.to_string()))
     }
 
     /// Spawn a remote PTY for `pane_id` and route its frames into `chan`. Blocks
@@ -424,10 +435,14 @@ fn ssh_dir() -> AppResult<PathBuf> {
 /// 3. The repo's built static-musl artifact relative to this crate's manifest
 ///    dir, which works for `tauri dev` from a checkout.
 fn resolve_helper(app: &AppHandle) -> AppResult<PathBuf> {
-    // 1. Bundled resource (production). Absent in `tauri dev` (no bundle), so a
-    // miss falls through to the override / dev path rather than erroring.
+    // 1. Bundled resource (production). In `tauri dev` this resolves to the
+    // checked-in `resources/swarm-remote` PLACEHOLDER (a text file that only
+    // exists so the bundle path resolves at build time) — uploading and exec'ing
+    // it on the server fails with "PLACEHOLDER: command not found", surfacing as
+    // "transport closed before the Hello handshake". So accept this candidate
+    // ONLY when it is a real ELF binary; otherwise fall through to the dev path.
     if let Ok(p) = app.path().resolve("swarm-remote", BaseDirectory::Resource) {
-        if p.is_file() {
+        if is_elf_binary(&p) {
             return Ok(p);
         }
     }
@@ -461,6 +476,18 @@ fn resolve_helper(app: &AppHandle) -> AppResult<PathBuf> {
         "remote helper not found; set SWARM_REMOTE_HELPER or build the musl artifact at {}",
         dev.display()
     )))
+}
+
+/// True iff `p` is a regular file whose first four bytes are the ELF magic
+/// (`\x7fELF`). Used to reject the checked-in `resources/swarm-remote` text
+/// placeholder so it is never uploaded as the server helper.
+fn is_elf_binary(p: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(p) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
 }
 
 /// Parse a successful `pty_spawn`/`pty_attach` Response into a [`SpawnResult`].

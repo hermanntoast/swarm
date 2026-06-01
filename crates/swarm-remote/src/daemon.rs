@@ -631,6 +631,19 @@ fn dispatch(
             }
         }
         "server_context" => server_context(req.id),
+        // Browse the server's directory tree for the "Add Remote Project" path
+        // picker. Not git-gated — always available, including the transport-only
+        // build. Defaults to the server's HOME (`~`) when no path is given.
+        "list_dir" => {
+            let path = str_field(&req.params, "path", "~");
+            match swarm_core::fsbrowse::list_directory(&path) {
+                Ok(listing) => match serde_json::to_value(listing) {
+                    Ok(v) => Response::ok(req.id, v),
+                    Err(e) => Response::err(req.id, e.to_string()),
+                },
+                Err(e) => Response::err(req.id, e.to_string()),
+            }
+        }
         // Agent session restore is NOT git-gated — `swarm_core::agent_session` is
         // always compiled in, so both the full and transport-only builds serve it.
         "agent_session_resume" => {

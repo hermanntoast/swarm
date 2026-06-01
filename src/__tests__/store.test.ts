@@ -51,6 +51,7 @@ vi.mock("../lib/ipc", () => ({
     agentSessionForget: vi.fn(),
     registerRemoteHost: vi.fn(),
     remoteConnect: vi.fn(),
+    remoteListDir: vi.fn(),
     remoteGit: vi.fn(),
     remoteGithub: vi.fn(),
     remoteWatchWorktree: vi.fn(() => Promise.resolve()),
@@ -348,6 +349,56 @@ describe("addWorkspace", () => {
   });
 });
 
+describe("connectRemoteHost", () => {
+  it("registers (native confirm), connects, and stashes the host context", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce({
+      swarmBin: "/root/.swarm-remote/bin/swarm-remote-1",
+      eventsDir: "/root/.swarm/events",
+      codexHome: "/root/.swarm/codex-home",
+    });
+    const ctx = await s().connectRemoteHost("build-box");
+    expect(m.registerRemoteHost).toHaveBeenCalledWith("build-box");
+    expect(m.remoteConnect).toHaveBeenCalledWith("build-box");
+    expect(ctx?.swarmBin).toBe("/root/.swarm-remote/bin/swarm-remote-1");
+    // Stashed so the picker + a later addRemoteWorkspace can read it.
+    expect(s().remoteContexts["build-box"]).toEqual(ctx);
+  });
+
+  it("returns null and never connects when the confirm is cancelled", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(false);
+    const ctx = await s().connectRemoteHost("build-box");
+    expect(ctx).toBeNull();
+    expect(m.remoteConnect).not.toHaveBeenCalled();
+    expect(s().error).toBeNull();
+  });
+
+  it("reuses a cached connection without re-prompting", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce({
+      swarmBin: "/srv/bin",
+      eventsDir: "/srv/events",
+      codexHome: "/srv/codex",
+    });
+    await s().connectRemoteHost("build-box");
+    m.registerRemoteHost.mockClear();
+    m.remoteConnect.mockClear();
+    // Second call hits the cache: no native confirm, no second SSH connect.
+    const again = await s().connectRemoteHost("build-box");
+    expect(again?.swarmBin).toBe("/srv/bin");
+    expect(m.registerRemoteHost).not.toHaveBeenCalled();
+    expect(m.remoteConnect).not.toHaveBeenCalled();
+  });
+
+  it("returns null and surfaces the error when the connection fails", async () => {
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockRejectedValueOnce(new Error("ssh: connection refused"));
+    const ctx = await s().connectRemoteHost("build-box");
+    expect(ctx).toBeNull();
+    expect(s().error).toBe("ssh: connection refused");
+  });
+});
+
 describe("addRemoteWorkspace", () => {
   it("adds nothing when the user cancels the host confirm", async () => {
     m.registerRemoteHost.mockResolvedValueOnce(false);
@@ -388,6 +439,26 @@ describe("addRemoteWorkspace", () => {
     expect(m.statusAndStats).not.toHaveBeenCalled();
     expect(m.prList).not.toHaveBeenCalled();
     expect(st.busy).toBe(false);
+  });
+
+  it("reuses a pre-connected host (modal browse flow) without a second confirm", async () => {
+    // The two-step modal connects first (to browse), then adds. The add must
+    // not raise a second native confirm or re-open the connection.
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce({
+      swarmBin: "/srv/bin",
+      eventsDir: "/srv/events",
+      codexHome: "/srv/codex",
+    });
+    await s().connectRemoteHost("build-box");
+    m.registerRemoteHost.mockClear();
+    m.remoteConnect.mockClear();
+
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    expect(s().workspaces).toHaveLength(1);
+    expect(s().workspaces[0].repo.path).toBe("/srv/app");
+    expect(m.registerRemoteHost).not.toHaveBeenCalled();
+    expect(m.remoteConnect).not.toHaveBeenCalled();
   });
 
   it("defaults a blank path to the remote home (~) and derives the name from the host", async () => {
@@ -518,6 +589,47 @@ describe("addRemoteWorkspace", () => {
       worktreePath: "/srv/app",
     });
     expect(m.statusAndStats).not.toHaveBeenCalled();
+  });
+
+  it("refreshRepoMeta keeps a remote workspace's location (regression: dropped → crash)", async () => {
+    // Repro of the live crash: the daemon's repo_info carries NO `location` and
+    // a CANONICAL path; a .git/ watcher event → refreshRepoMeta replacing `repo`
+    // wholesale dropped the remote location, so the next makeGitApi(undefined)
+    // threw "undefined is not an object (evaluating 'location.kind')".
+    m.registerRemoteHost.mockResolvedValueOnce(true);
+    m.remoteConnect.mockResolvedValueOnce(undefined);
+    m.remoteGit.mockImplementation((_host: string, method: string) => {
+      if (method === "repo_info") {
+        // Daemon shape: no `location`, path canonicalized with a trailing slash.
+        return Promise.resolve({
+          isRepo: true,
+          headBranch: "main",
+          name: "daemon-name",
+          path: "/srv/app/",
+          originUrl: null,
+        });
+      }
+      if (method === "status_and_stats") {
+        return Promise.resolve({
+          changes: [],
+          stats: { filesChanged: 0, insertions: 0, deletions: 0 },
+        });
+      }
+      return Promise.reject(new Error(`unexpected method ${method}`));
+    });
+    await s().addRemoteWorkspace("build-box", "/srv/app");
+    const ws = s().workspaces[0];
+
+    // Simulate the daemon's .git/ watcher event.
+    await s().refreshRepoMeta(ws.id);
+    const after = s().workspaces[0].repo;
+    // Location preserved (so the next makeGitApi doesn't throw), path not drifted
+    // to the canonical trailing-slash form, but the git metadata IS refreshed.
+    expect(after.location).toEqual({ kind: "remote", host: "build-box", path: "/srv/app" });
+    expect(after.path).toBe("/srv/app");
+    expect(after.headBranch).toBe("main");
+    // And a follow-up status refresh routes cleanly (would have thrown before).
+    await expect(s().refreshStatus(ws.id)).resolves.toBeUndefined();
   });
 
   it("routes refreshStatus to the remote daemon for a remote workspace", async () => {

@@ -552,6 +552,20 @@ impl<W: Write + Send + 'static> RpcClient<W> {
         serde_json::from_value(ok).map_err(io_other)
     }
 
+    /// List the immediate subdirectories of a remote `path` (`~` expanded) for
+    /// the "Add Remote Project" picker. An `err` response or a malformed payload
+    /// maps to an `io::Error`.
+    pub fn list_dir(&self, path: &str) -> io::Result<crate::fsbrowse::DirListing> {
+        let resp = self.call("list_dir", serde_json::json!({ "path": path }))?;
+        if let Some(err) = resp.err {
+            return Err(io_other(err));
+        }
+        let ok = resp
+            .ok
+            .ok_or_else(|| io_other("list_dir returned no result"))?;
+        serde_json::from_value(ok).map_err(io_other)
+    }
+
     // -----------------------------------------------------------------------
     // Git wrappers. Thin: each builds the params JSON with the same field names
     // the daemon's `git_dispatch` reads, and returns the raw `Response` (the
